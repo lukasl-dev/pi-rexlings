@@ -25,6 +25,7 @@ import {
   agentTool,
   agentWidget,
 } from "./presentation.ts";
+import { triggers } from "./routing.ts";
 import { piSessionSchema } from "./sessions.ts";
 
 const empty = Type.Object({});
@@ -41,6 +42,9 @@ const executionSchema = Type.Union(
     Type.Object(
       {
         backend: Type.Literal("bubblewrap"),
+        scope: Type.Optional(
+          Type.Union([Type.Literal("agent"), Type.Literal("workload")]),
+        ),
         writable: Type.Optional(Type.Boolean({ default: false })),
         network: Type.Optional(Type.Boolean({ default: true })),
       },
@@ -86,6 +90,15 @@ function summary(run: Run) {
     name: run.name,
     taskName: run.taskName,
     phase: run.phase,
+    activity: run.phase === "finished" ? undefined : run.activity,
+    assignment: run.assignment,
+    queued: run.queue,
+    cwd: run.cwd,
+    workspace: run.workspace,
+    resources: run.resources,
+    policy: run.policy,
+    environment: run.environment,
+    budget: run.budget,
     status: run.status,
     rexSession: run.rexSession,
     host: run.remoteHost,
@@ -136,6 +149,10 @@ export default function extension(pi: ExtensionAPI): void {
     const content = [
       `Child report: ${label}`,
       `Outcome: ${outcome}`,
+      ...(answer.assignment ? ["Task: " + answer.assignment] : []),
+      ...(answer.data !== undefined
+        ? ["Result: " + JSON.stringify(answer.data).slice(0, previewLimit)]
+        : []),
       ...(run.remoteHost ? [`Rex host: ${run.remoteHost}`] : []),
       `Rex session: ${run.rexSession}`,
       `Rex tab: ${run.window ?? "not acquired"}`,
@@ -156,6 +173,8 @@ export default function extension(pi: ExtensionAPI): void {
         content,
         details: {
           id,
+          assignment: answer.assignment,
+          data: answer.data,
           name: run.name,
           taskName: run.taskName,
           outcome,
@@ -255,6 +274,84 @@ export default function extension(pi: ExtensionAPI): void {
     ],
     parameters: Type.Object({
       execution: Type.Optional(executionSchema),
+      resources: Type.Optional(
+        Type.Object(
+          {
+            cpu: Type.Optional(Type.Number({ minimum: 0.001 })),
+            memoryMiB: limit(),
+            swapMiB: limit(0),
+            tasks: limit(),
+          },
+          strict,
+        ),
+      ),
+      environment: Type.Optional(
+        Type.Object(
+          { flake: Type.String(), locked: Type.Optional(Type.Boolean()) },
+          strict,
+        ),
+      ),
+      budget: Type.Optional(
+        Type.Object(
+          {
+            durationSeconds: limit(),
+            turns: limit(),
+            toolCalls: limit(),
+            idleSeconds: limit(),
+            costUsd: Type.Optional(Type.Number({ exclusiveMinimum: 0 })),
+          },
+          strict,
+        ),
+      ),
+      policy: Type.Optional(
+        Type.Object(
+          {
+            tools: Type.Optional(Type.Array(Type.String(), { maxItems: 256 })),
+            publish: Type.Optional(Type.Boolean()),
+            record: Type.Optional(
+              Type.Union([
+                Type.Literal("none"),
+                Type.Literal("read"),
+                Type.Literal("write"),
+              ]),
+            ),
+          },
+          strict,
+        ),
+      ),
+      result: Type.Optional(
+        Type.Object(
+          {
+            schema: Type.Record(Type.String(), Type.Unknown(), {
+              description: "Object JSON schema for rex_submit",
+            }),
+          },
+          strict,
+        ),
+      ),
+      workspace: Type.Optional(
+        Type.Union([
+          Type.Object(
+            {
+              mode: Type.Enum([
+                "shared",
+                "readonly",
+                "overlay",
+                "snapshot",
+                "empty",
+              ]),
+            },
+            strict,
+          ),
+          Type.Object(
+            {
+              mode: Type.Literal("worktree"),
+              base: Type.Optional(Type.String()),
+            },
+            strict,
+          ),
+        ]),
+      ),
       persistent: Type.Optional(
         Type.Boolean({
           description: "Keep Pi open between tasks and across parent exits.",
@@ -341,6 +438,12 @@ export default function extension(pi: ExtensionAPI): void {
         sharedRecord: args.sharedRecord ?? false,
         sendTo: args.sendTo ?? [],
         ...(args.execution !== undefined && { execution: args.execution }),
+        ...(args.resources && { resources: args.resources }),
+        ...(args.environment && { environment: args.environment }),
+        ...(args.budget && { budget: args.budget }),
+        ...(args.workspace && { workspace: args.workspace }),
+        ...(args.policy && { policy: args.policy }),
+        ...(args.result && { resultSpec: args.result }),
         ...(args.task !== undefined && { task: args.task }),
         ...(args.piSession && { piSession: args.piSession }),
         ...(args.name && { name: args.name }),
@@ -351,8 +454,136 @@ export default function extension(pi: ExtensionAPI): void {
         ...summary(run),
         note: args.task
           ? "Launch acknowledgement. Results arrive automatically."
-          : "Idle agent. Send work with rex_message.",
+          : "Idle agent. Queue work with rex_assign.",
       });
+    },
+  });
+
+  pi.registerTool({
+    name: "rex_assign",
+    label: "Assign task",
+    description: "Queue one task on a persistent agent. Higher priority first.",
+    parameters: Type.Object({
+      agent: Type.String(),
+      task: Type.String({ minLength: 1, maxLength: messageLimit }),
+      priority: Type.Optional(Type.Integer()),
+    }),
+    async execute(_id, { agent, task, priority }) {
+      return result(await current().assign(agent, task, priority));
+    },
+  });
+
+  pi.registerTool({
+    name: "rex_task",
+    label: "Inspect assignment",
+    description:
+      "Inspect a known assignment or retrieve its structured result.",
+    parameters: Type.Object({ agent: Type.String(), id: Type.String() }),
+    async execute(_id, { agent, id }) {
+      return result(current().task(agent, id));
+    },
+  });
+
+  pi.registerTool({
+    name: "rex_group",
+    label: "Agent group",
+    description: "Read a group or replace members. Message @name to broadcast.",
+    parameters: Type.Object({
+      name: Type.String(),
+      members: Type.Optional(Type.Array(Type.String(), { maxItems: 128 })),
+    }),
+    async execute(_id, { name, members }) {
+      return result(current().group(name, members));
+    },
+  });
+
+  pi.registerTool({
+    name: "rex_subscribe",
+    label: "Event subscription",
+    description:
+      "Wake a persistent agent with source event metadata. " +
+      "Replace subscriptions for this pair; [] removes them.",
+    parameters: Type.Object({
+      agent: Type.String(),
+      source: Type.String(),
+      events: Type.Array(Type.Union(triggers.map((t) => Type.Literal(t))), {
+        uniqueItems: true,
+        maxItems: triggers.length,
+      }),
+    }),
+    async execute(_id, { agent, source, events }) {
+      current().subscribe(agent, source, events);
+      return result({ agent, source, events });
+    },
+  });
+
+  pi.registerTool({
+    name: "rex_capabilities",
+    label: "Host capabilities",
+    description: "Inspect local host or pass a Rex host and session ID.",
+    parameters: Type.Object({
+      host: Type.Optional(Type.String()),
+      session: Type.Optional(Type.String()),
+    }),
+    async execute(_id, { host, session }) {
+      return result(await current().capabilities(host, session));
+    },
+  });
+
+  for (const artifact of ["changes", "usage"] as const)
+    pi.registerTool({
+      name: "rex_" + artifact,
+      label: "Agent " + artifact,
+      description:
+        artifact === "changes"
+          ? "Inspect the agent workspace diff."
+          : "Inspect agent resource usage and progress signals.",
+      parameters: Type.Object({ agent: Type.String() }),
+      async execute(_id, { agent }) {
+        return result((await current().inspect(agent, artifact)) ?? null);
+      },
+    });
+
+  pi.registerTool({
+    name: "rex_checkpoint",
+    label: "Checkpoint local agent",
+    description:
+      "Save idle or completed Pi history, optionally snapshot " +
+      "the workspace and stop the original after saving.",
+    parameters: Type.Object({
+      agent: Type.String(),
+      workspace: Type.Optional(Type.Boolean()),
+      suspend: Type.Optional(Type.Boolean()),
+    }),
+    async execute(_id, { agent, workspace, suspend }) {
+      return result(await current().checkpoint(agent, workspace, suspend));
+    },
+  });
+
+  pi.registerTool({
+    name: "rex_restore",
+    label: "Branch from checkpoint",
+    description:
+      "Branch from a local checkpoint. An explicit destination " +
+      "transfers the full history to that Rex host, not workspace files.",
+    parameters: Type.Object({
+      checkpoint: Type.String(),
+      destination: Type.Optional(
+        Type.Object(
+          {
+            host: Type.String({ minLength: 1 }),
+            session: Type.String({ minLength: 1 }),
+            cwd: Type.String({ pattern: "^/" }),
+          },
+          strict,
+        ),
+      ),
+      task: Type.Optional(Type.String({ minLength: 1, maxLength: 100000 })),
+    }),
+    async execute(_id, { checkpoint, task, destination }) {
+      return result(
+        summary(await current().restore(checkpoint, task, destination)),
+      );
     },
   });
 

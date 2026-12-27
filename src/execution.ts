@@ -2,19 +2,33 @@ import { mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { executable, object } from "./config.ts";
+import { managedWorkspace } from "./workspace.ts";
 
 interface Limits {
-  cpuPercent?: number;
   memoryMiB?: number;
   swapMiB?: number;
   tasks?: number;
 }
 
+export interface Resources extends Limits {
+  cpu?: number;
+}
+
+export interface Environment {
+  flake: string;
+  locked?: boolean;
+}
+
 export type Execution =
   | { backend: "native" }
-  | { backend: "bubblewrap"; writable?: boolean; network?: boolean }
+  | {
+      backend: "bubblewrap";
+      writable?: boolean;
+      network?: boolean;
+      scope?: "agent" | "workload";
+    }
   | { backend: "microvm"; cpus?: number; memoryMiB?: number }
-  | ({ backend: "systemd" } & Limits);
+  | ({ backend: "systemd"; cpuPercent?: number } & Limits);
 
 interface Context {
   env: NodeJS.ProcessEnv;
@@ -23,6 +37,9 @@ interface Context {
   cwd: string;
   session: string;
   rexSession: string;
+  overlay?: boolean;
+  resources?: Resources;
+  environment?: Environment;
 }
 
 // Also validated on the destination, before Pi or TypeBox is available.
@@ -30,16 +47,15 @@ export function isExecution(value: unknown): value is Execution {
   if (!object(value)) return false;
   const only = (...keys: string[]) =>
     Object.keys(value).every((key) => key === "backend" || keys.includes(key));
-  const integer = (n: unknown, min = 1, max = 2 ** 31 - 1) =>
-    n === undefined ||
-    (typeof n === "number" && Number.isInteger(n) && n >= min && n <= max);
-
   switch (value.backend) {
     case "native":
       return only();
     case "bubblewrap":
       return (
-        only("writable", "network") &&
+        only("writable", "network", "scope") &&
+        (value.scope === undefined ||
+          value.scope === "agent" ||
+          value.scope === "workload") &&
         [value.writable, value.network].every(
           (v) => v === undefined || typeof v === "boolean",
         )
@@ -54,13 +70,55 @@ export function isExecution(value: unknown): value is Execution {
       return (
         only("cpuPercent", "memoryMiB", "swapMiB", "tasks") &&
         integer(value.cpuPercent) &&
-        integer(value.memoryMiB) &&
-        integer(value.swapMiB, 0) &&
-        integer(value.tasks)
+        validLimits(value)
       );
     default:
       return false;
   }
+}
+
+const maxInt32 = 2 ** 31 - 1;
+
+function integer(n: unknown, min = 1, max = maxInt32) {
+  return (
+    n === undefined ||
+    (typeof n === "number" && Number.isInteger(n) && n >= min && n <= max)
+  );
+}
+
+function validLimits(value: Record<string, unknown>) {
+  return (
+    integer(value.memoryMiB) &&
+    integer(value.swapMiB, 0) &&
+    integer(value.tasks)
+  );
+}
+
+export function isResources(value: unknown): value is Resources {
+  if (!object(value)) return false;
+  const { cpu } = value;
+  return (
+    Object.values(value).some((n) => n !== undefined) &&
+    Object.keys(value).every((key) =>
+      ["cpu", "memoryMiB", "swapMiB", "tasks"].includes(key),
+    ) &&
+    (cpu === undefined ||
+      (typeof cpu === "number" && cpu >= 0.001 && cpu * 100 <= maxInt32)) &&
+    validLimits(value)
+  );
+}
+
+export function isEnvironment(value: unknown): value is Environment {
+  return (
+    object(value) &&
+    Object.keys(value).every((key) => key === "flake" || key === "locked") &&
+    typeof value.flake === "string" &&
+    value.flake.length > 0 &&
+    value.flake.trim() === value.flake &&
+    !value.flake.startsWith("-") &&
+    !/[\0\r\n]/.test(value.flake) &&
+    (value.locked === undefined || typeof value.locked === "boolean")
+  );
 }
 
 // All backends wrap the same argv, including custom Pi launcher arguments.
@@ -69,25 +127,62 @@ export function executionCommand(
   context: Context,
   command: string[],
 ): string[] {
-  if (execution === undefined) return command;
-  if (!isExecution(execution)) throw new Error("Invalid execution options");
-  if (execution.backend === "native") return command;
-  if (process.platform !== "linux")
+  const { env, resources, environment } = context;
+  if (execution !== undefined && !isExecution(execution))
+    throw new Error("Invalid execution options");
+  if (resources !== undefined && !isResources(resources))
+    throw new Error("Invalid resources");
+  if (environment !== undefined && !isEnvironment(environment))
+    throw new Error("Invalid environment");
+  if (execution?.backend === "systemd" && resources)
+    throw new Error("Cannot combine systemd execution and resources");
+  if (
+    process.platform !== "linux" &&
+    (resources || (execution && execution.backend !== "native"))
+  )
     throw new Error("Rexlings execution backends require Linux");
 
-  switch (execution.backend) {
-    case "systemd":
-      return [...scope(context.env, execution), ...command];
-    case "bubblewrap":
-      return [...sandbox(context, execution), ...command];
-    case "microvm":
-      return [...guest(context, execution), ...command];
+  const prefix: string[] = [];
+  if (resources) {
+    // systemd accepts at most two decimal places in a percentage.
+    const percent =
+      resources.cpu === undefined
+        ? undefined
+        : Number((resources.cpu * 100).toFixed(2));
+    prefix.push(...scope(env, resources, percent));
   }
+  switch (execution?.backend) {
+    case "systemd":
+      prefix.push(...scope(env, execution, execution.cpuPercent));
+      break;
+    case "bubblewrap":
+      if (execution.scope === "workload") executable("bwrap", env);
+      else prefix.push(...sandbox(context, execution));
+      break;
+    case "microvm":
+      prefix.push(...guest(context, execution));
+      break;
+  }
+  if (environment) {
+    prefix.push(
+      executable("nix", env),
+      "develop",
+      "--no-write-lock-file",
+      ...(environment.locked === false ? [] : ["--no-update-lock-file"]),
+      environment.flake,
+      "--command",
+    );
+  }
+  return prefix.length ? [...prefix, ...command] : command;
 }
 
-function scope(env: NodeJS.ProcessEnv, limits: Limits): string[] {
+function scope(
+  env: NodeJS.ProcessEnv,
+  limits: Limits,
+  cpuPercent?: number,
+): string[] {
   const properties: [string, number | undefined, string][] = [
-    ["CPUQuota", limits.cpuPercent, "%"],
+    ["CPUQuota", cpuPercent, "%"],
     ["MemoryMax", limits.memoryMiB, "M"],
     ["MemorySwapMax", limits.swapMiB, "M"],
     ["TasksMax", limits.tasks, ""],
@@ -108,7 +203,7 @@ function scope(env: NodeJS.ProcessEnv, limits: Limits): string[] {
 }
 
 function sandbox(
-  { env, profile, directory, cwd, session }: Context,
+  { env, profile, directory, cwd, session, overlay }: Context,
   options: Extract<Execution, { backend: "bubblewrap" }>,
 ): string[] {
   const bwrap = executable("bwrap", env);
@@ -117,7 +212,11 @@ function sandbox(
   const inside = (path: string, root: string) =>
     path === root || path.startsWith(join(root, sep));
 
-  if (!options.writable && (inside(state, project) || inside(project, state)))
+  const managed = managedWorkspace(realpathSync(directory), project);
+  if (
+    !options.writable &&
+    (inside(state, project) || (inside(project, state) && !managed))
+  )
     throw new Error("Read-only workspace overlaps the writable Pi profile");
 
   const binds = options.writable ? [project, state] : [state];
@@ -131,6 +230,12 @@ function sandbox(
   mkdirSync(tmp, { mode: 0o700 });
 
   return [
+    // Linux ties the parent-death signal to the spawning thread. A Rex
+    // worker can retire while the terminal is live. Keep a waiting parent.
+    "/bin/sh",
+    "-c",
+    '"$@"; exit $?',
+    "rexlings",
     bwrap,
     "--die-with-parent",
     "--unshare-all",
@@ -143,6 +248,11 @@ function sandbox(
     "/dev",
     ...(options.network !== false ? ["--share-net"] : []),
     ...binds.flatMap((path) => ["--bind", path, path]),
+    ...(overlay
+      ? ["--overlay-src", project, "--tmp-overlay", project]
+      : managed && !options.writable
+        ? ["--ro-bind", project, project]
+        : []),
     "--setenv",
     "TMPDIR",
     tmp,

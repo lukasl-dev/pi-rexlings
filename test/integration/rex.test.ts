@@ -143,6 +143,23 @@ async function fixture(t: TestContext, parentArgv = keeper, remote = false) {
       );
     chunk({ role: "assistant", content: "" });
     const calls: { name: string; args: unknown }[] = [];
+    if (!followUp && transcript.includes("OVERLAY_TEST"))
+      calls.push({
+        name: "bash",
+        args: { command: "echo OVERLAY_OK >proof && cat proof" },
+      });
+    if (!followUp && transcript.includes("WORKLOAD_TEST"))
+      calls.push({
+        name: "bash",
+        args: {
+          command:
+            'test -z "$PI_CODING_AGENT_DIR" && ' +
+            "! grep -q eth /proc/net/dev && " +
+            'echo "$(cat seed)-isolated" > proof',
+        },
+      });
+    if (!followUp && transcript.includes("STRUCTURED_TEST"))
+      calls.push({ name: "rex_submit", args: { count: 42 } });
     if (parent && !handoff && !followUp)
       calls.push({ name: "rex_subagent", args: delegation });
     if (transcript.includes("HELP_CHILD"))
@@ -689,6 +706,167 @@ test(
 );
 
 test(
+  "offline workload keeps Pi online and publishes a snapshot diff",
+  {
+    skip: !process.env.PI_REXLINGS_TEST_BACKENDS,
+    timeout: 30000,
+  },
+  async (t) => {
+    const f = await fixture(t);
+    await exec("git", ["init", "-q"], { cwd: f.cwd });
+    writeFileSync(join(f.cwd, "seed"), "start");
+    symlinkSync(
+      join(process.env.XDG_RUNTIME_DIR!, "systemd"),
+      join(f.env.XDG_RUNTIME_DIR!, "systemd"),
+    );
+    const host = await f.host();
+    const run = await host.launch({
+      ...model,
+      cwd: f.cwd,
+      task: "WORKLOAD_TEST",
+      execution: {
+        backend: "bubblewrap",
+        scope: "workload",
+        network: false,
+        writable: true,
+      },
+      resources: { cpu: 1.5, memoryMiB: 1024 },
+      workspace: { mode: "snapshot" },
+    });
+    const { result } = await until(() => f.results[0], "workload report");
+    assert.equal(result.outcome, "completed", result.text);
+    assert.equal(existsSync(join(f.cwd, "proof")), false);
+    assert.match(
+      String(await host.inspect(run.id, "changes")),
+      /\+start-isolated/,
+    );
+    const saved = await host.checkpoint(run.id, true);
+    const fork = await host.restore(saved.id, "RESTORED_WORKLOAD");
+    assert.equal(
+      readFileSync(join(fork.cwd, "proof"), "utf8"),
+      "start-isolated\n",
+    );
+    await until(() => host.runs.get(fork.id)?.activity === "idle", "restored");
+    const stopped = await host.checkpoint(fork.id, true, true);
+    assert.ok("suspended" in stopped && stopped.suspended);
+  },
+);
+
+test(
+  "duration budget ends an unresponsive request",
+  {
+    timeout: 30000,
+  },
+  async (t) => {
+    const f = await fixture(t);
+    const host = await f.host();
+    await host.launch({
+      ...model,
+      cwd: f.cwd,
+      task: "SLOW_CHILD",
+      budget: { durationSeconds: 2 },
+    });
+    const { result } = await until(() => f.results[0], "budget report");
+    assert.equal(result.outcome, "failed");
+    assert.match(result.text, /durationSeconds/);
+  },
+);
+
+test(
+  "queued tasks survive reload and idle closure preserves results",
+  {
+    timeout: 50000,
+  },
+  async (t) => {
+    const f = await fixture(t);
+    const first = await f.host(true);
+    const agent = await first.launch({
+      ...model,
+      cwd: f.cwd,
+      persistent: true,
+      task: "WAIT_FOR_RELEASE",
+    });
+    const release = await until(f.release, "first request");
+    const low = await first.assign(agent.id, "LOW_PRIORITY", 1);
+    const high = await first.assign(agent.id, "HIGH_PRIORITY", 3);
+    first.group("audit", [agent.id, agent.name]);
+    await first.shutdown(true);
+    const host = await f.host();
+    assert.deepEqual(host.group("audit").members, [agent.id]);
+    release();
+    await until(() => f.requests.length === 2, "priority assignment");
+    assert.match(JSON.stringify(f.requests[1]!.messages), /HIGH_PRIORITY/);
+    assert.doesNotMatch(
+      JSON.stringify(f.requests[1]!.messages),
+      /LOW_PRIORITY/,
+    );
+    f.release()!();
+    await until(() => f.requests.length === 3, "queued task");
+    assert.equal(host.task(agent.id, high.id).phase, "completed");
+    f.release()!();
+    await until(
+      () => host.task(agent.id, low.id).phase === "completed",
+      "report",
+    );
+    const usage = await host.inspect(agent.id, "usage");
+    assert.ok(usage);
+    const saved = await host.checkpoint(agent.id);
+    const fork = await host.restore(saved.id);
+    assert.notEqual(fork.sessionFile, agent.sessionFile);
+    const rex = new Rex(f.env);
+    await rex.identity();
+    await rex.close(f.session, agent.terminal!);
+    await until(() => host.runs.get(agent.id)?.phase === "finished", "closure");
+    assert.equal(host.runs.get(agent.id)?.result?.outcome, "completed");
+    assert.equal(f.results.length, 0);
+    assert.equal(host.task(agent.id, low.id).phase, "completed");
+    await host.cancel(fork.id);
+  },
+);
+
+test(
+  "structured result wakes subscriber without a peer grant",
+  {
+    timeout: 30000,
+  },
+  async (t) => {
+    const f = await fixture(t);
+    const host = await f.host();
+    const target = await host.launch({
+      ...model,
+      cwd: f.cwd,
+      persistent: true,
+    });
+    const source = await host.launch({
+      ...model,
+      cwd: f.cwd,
+      task: "STRUCTURED_TEST",
+      resultSpec: {
+        schema: {
+          type: "object",
+          properties: { count: { type: "integer" } },
+          required: ["count"],
+          additionalProperties: false,
+        },
+      },
+      policy: { tools: [], publish: false },
+    });
+    host.subscribe(target.id, source.id, ["completed"]);
+    const { result } = await until(() => f.results[0], "structured result");
+    assert.equal(result.outcome, "completed", result.text);
+    assert.deepEqual(result.data, { count: 42 });
+    await until(
+      () =>
+        f.requests.some((r) =>
+          JSON.stringify(r.messages).includes("Subscribed event"),
+        ),
+      "event wake",
+    );
+    await host.cancel(target.id);
+  },
+);
+
+test(
   "persistent agent reports across parent exits and changes of block",
   { timeout: 40000 },
   async (t) => {
@@ -808,6 +986,61 @@ test(
 );
 
 test(
+  "explicit restore transfers a private history clone between servers",
+  {
+    timeout: 30000,
+  },
+  async (t) => {
+    const parent = await fixture(t);
+    const remote = await fixture(t, keeper, true);
+    await parent.rex("hosts", "add", "fixture", remote.endpoint);
+    const host = await parent.host();
+    const info = await host.capabilities("fixture", remote.session);
+    assert.ok(info.installed.includes("node"));
+    const run = await host.launch({
+      ...model,
+      cwd: parent.cwd,
+      task: "LOCAL_SEED",
+    });
+    await until(() => parent.results[0], "original report");
+    const saved = await host.checkpoint(run.id);
+    const branch = await host.restore(saved.id, "REMOTE_BRANCH", {
+      host: "fixture",
+      session: remote.session,
+      cwd: remote.cwd,
+    });
+    assert.equal(branch.problem, null);
+    const request = await until(() => remote.requests[0], "remote branch");
+    const messages = JSON.stringify(request.messages);
+    assert.match(messages, /LOCAL_SEED/);
+    assert.match(messages, /REMOTE_BRANCH/);
+    await host.cancel(branch.id);
+  },
+);
+
+test(
+  "overlay writes are visible only inside the child",
+  {
+    skip: !process.env.PI_REXLINGS_TEST_BACKENDS,
+    timeout: 30000,
+  },
+  async (t) => {
+    const f = await fixture(t);
+    const host = await f.host();
+    await host.launch({
+      ...model,
+      cwd: f.cwd,
+      task: "OVERLAY_TEST",
+      workspace: { mode: "overlay" },
+    });
+    const { result } = await until(() => f.results[0], "overlay report");
+    assert.equal(result.outcome, "completed", result.text);
+    assert.match(JSON.stringify(f.requests[1]!.messages), /OVERLAY_OK/);
+    assert.equal(existsSync(join(f.cwd, "proof")), false);
+  },
+);
+
+test(
   "remote persistent agent publishes a file and directory",
   {
     timeout: 40_000,
@@ -825,12 +1058,14 @@ test(
     });
     t.after(() => host.shutdown(true));
     await host.start();
+    await exec("git", ["init", "-q"], { cwd: remote.cwd });
     mkdirSync(join(remote.cwd, "folder"));
     writeFileSync(join(remote.cwd, "folder", "empty"), "");
     writeFileSync(join(remote.cwd, "data"), Buffer.from([0, 255, 42]));
     const run = await host.launch({
       ...model,
       task: "PUBLISH_FILES",
+      workspace: { mode: "snapshot" },
       ...(process.env.PI_REXLINGS_TEST_BACKENDS && {
         execution: { backend: "bubblewrap" as const },
       }),
@@ -839,7 +1074,17 @@ test(
       session: remote.session,
       cwd: remote.cwd,
     });
-    const event = await until(() => events.at(0), "remote report");
+    const event = await until(
+      () => events.at(0) ?? parent.results[0]?.result,
+      "remote report",
+    );
+    if (!("kind" in event)) {
+      const rex = new Rex(remote.env);
+      await rex.identity();
+      assert.fail(
+        event.text + (await rex.capture(remote.session, run.terminal!)),
+      );
+    }
     assert.equal(event.kind, "report");
     const batch = event.result.outputs?.[0];
     assert.ok(batch);
@@ -849,6 +1094,8 @@ test(
       Buffer.from([0, 255, 42]),
     );
     assert.equal(readFileSync(join(path, "folder", "empty")).length, 0);
+    assert.ok(await host.inspect(run.id, "usage"));
+    assert.equal(await host.inspect(run.id, "changes"), "");
     await host.message(run.id, "CHECK_REMOTE_MAIL");
     await until(() => events.at(1), "remote follow-up");
     assert.match(JSON.stringify(remote.requests.at(-1)), /CHECK_REMOTE_MAIL/);

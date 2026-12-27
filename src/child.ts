@@ -27,13 +27,17 @@ import {
 } from "./mail.ts";
 import { snapshot } from "./outputs.ts";
 import { claimSession } from "./ownership.ts";
+import { watchUsage } from "./usage.ts";
+import { installPolicy } from "./policy.ts";
+import { installWorkload } from "./workload.ts";
 
 const reportLimit = 160_000;
 
 type ChildState =
   | { kind: "idle" }
   | { kind: "working"; last: AssistantMessage | undefined }
-  | { kind: "reported" };
+  | { kind: "reported" }
+  | { kind: "stopped" };
 
 interface SessionHandle {
   timer: NodeJS.Timeout;
@@ -82,6 +86,7 @@ export default function child(pi: ExtensionAPI): void {
   const cursor = join(directory, "cursor.json");
   const policy = join(directory, "send-to.json");
   const record = join(directory, "record.json");
+  const assignmentPath = join(directory, "assignment.json");
 
   const savedPolicy = optionalJson(policy);
   let sendTo = isStringArray(savedPolicy) ? savedPolicy : (task.sendTo ?? []);
@@ -92,29 +97,74 @@ export default function child(pi: ExtensionAPI): void {
     : { kind: "idle" };
   const outputs: string[] = [];
 
+  const savedAssignment = optionalJson(assignmentPath);
+  if (
+    savedAssignment != null &&
+    (typeof savedAssignment !== "string" || !uuid.test(savedAssignment))
+  )
+    throw new Error("Invalid assignment ID");
+  let assignment =
+    savedAssignment === undefined
+      ? task.assignment
+      : (savedAssignment ?? undefined);
+
+  const submitted = installPolicy(pi, task.policy, task.resultSpec);
+  if (
+    task.execution?.backend === "bubblewrap" &&
+    task.execution.scope === "workload"
+  )
+    installWorkload(pi, task.execution);
+
+  watchUsage(pi, directory, task.budget, (reason) => {
+    state = { kind: "stopped" };
+    const failure = childResult(id, "failed", reason);
+    if (assignment) failure.assignment = assignment;
+    atomicJson(report, failure);
+  });
+
   function publish(
     outcome: Outcome,
     text: string,
     session: string | undefined,
   ): void {
     if (state.kind !== "working") return;
+    const data = submitted();
+    if (task.resultSpec && outcome === "completed" && data === undefined) {
+      outcome = "failed";
+      text = "Child finished without submitting the requested result";
+    }
     const body =
       text.length > reportLimit
         ? text.slice(0, reportLimit) + "\n[Truncated; see Pi session]"
         : text;
     const result = childResult(id, outcome, body, session ?? null, outputs);
-    if (task.persistent) post({ kind: "report", result });
-    else atomicJson(report, result);
+    if (assignment) result.assignment = assignment;
+    if (data !== undefined) result.data = data;
+    if (task.persistent) {
+      post({ kind: "report", result });
+      atomicJson(assignmentPath, null);
+    } else atomicJson(report, result);
+    assignment = undefined;
     outputs.length = 0;
     state = { kind: "reported" };
   }
 
-  function receive(): void {
+  function receive(idle: () => boolean): void {
     for (;;) {
       const raw = optionalJson(join(directory, `in-${received + 1}.json`));
       if (raw === undefined) return;
       const command = parseCommand(raw);
       switch (command.kind) {
+        case "assign":
+          if (!task.persistent) throw new Error("Not a persistent agent");
+          if (assignment || state.kind === "working" || !idle()) return;
+          assignment = command.id;
+          atomicJson(assignmentPath, assignment);
+          pi.sendMessage(
+            ...agentMessage({ ...command, from: "parent", mode: "followUp" }),
+          );
+          atomicJson(cursor, ++received);
+          return;
         case "permissions":
           sendTo = command.sendTo;
           atomicJson(policy, sendTo);
@@ -155,9 +205,11 @@ export default function child(pi: ExtensionAPI): void {
       terminal,
       directory,
     });
+    if (task.persistent && !assignment)
+      post({ kind: "activity", state: "idle" });
     const timer = setInterval(() => {
       try {
-        receive();
+        if (state.kind !== "stopped") receive(() => ctx.isIdle());
       } catch (error) {
         clearInterval(timer);
         ctx.ui.notify(`Rexlings inbox: ${error}`, "error");
@@ -167,6 +219,8 @@ export default function child(pi: ExtensionAPI): void {
   });
 
   pi.on("agent_start", () => {
+    if (state.kind === "stopped") return;
+    if (task.persistent) post({ kind: "activity", state: "working" });
     if (task.persistent || state.kind !== "reported")
       state = { kind: "working", last: undefined };
   });
@@ -177,6 +231,16 @@ export default function child(pi: ExtensionAPI): void {
   pi.on("agent_settled", (event, ctx) => {
     if (state.kind !== "working") return;
     if (event.aborted || state.last?.stopReason === "aborted") {
+      if (task.persistent) {
+        if (assignment)
+          publish(
+            "cancelled",
+            "Task interrupted",
+            ctx.sessionManager.getSessionFile(),
+          );
+        post({ kind: "activity", state: "idle" });
+      }
+      outputs.length = 0;
       state = { kind: "idle" };
       return;
     }
@@ -192,6 +256,7 @@ export default function child(pi: ExtensionAPI): void {
     active = undefined;
 
     if (
+      state.kind === "stopped" ||
       event.reason !== "quit" ||
       (state.kind === "reported" && !task.persistent)
     )
@@ -200,7 +265,9 @@ export default function child(pi: ExtensionAPI): void {
       report,
       childResult(
         id,
-        task.persistent && state.kind !== "working" ? "completed" : "failed",
+        task.persistent && !assignment && state.kind !== "working"
+          ? "completed"
+          : "failed",
         task.persistent
           ? "Persistent agent closed"
           : "Child Pi exited before publishing a settled result",
@@ -214,23 +281,24 @@ export default function child(pi: ExtensionAPI): void {
   pi.on("session_before_fork", block);
   pi.on("session_before_tree", block);
 
-  pi.registerTool({
-    name: "rex_publish",
-    label: "Publish artefacts",
-    description: "Snapshot files or directories for the next task report.",
-    parameters: Type.Object({
-      paths: Type.Array(Type.String({ minLength: 1 }), {
-        minItems: 1,
-        maxItems: 64,
+  if (task.policy?.publish !== false)
+    pi.registerTool({
+      name: "rex_publish",
+      label: "Publish artefacts",
+      description: "Snapshot files or directories for the next task report.",
+      parameters: Type.Object({
+        paths: Type.Array(Type.String({ minLength: 1 }), {
+          minItems: 1,
+          maxItems: 64,
+        }),
       }),
-    }),
-    async execute(_id, { paths }) {
-      const batch = randomUUID();
-      const names = await snapshot(directory, batch, paths);
-      outputs.push(batch);
-      return reply({ batch, names });
-    },
-  });
+      async execute(_id, { paths }) {
+        const batch = randomUUID();
+        const names = await snapshot(directory, batch, paths);
+        outputs.push(batch);
+        return reply({ batch, names });
+      },
+    });
 
   pi.registerTool({
     name: "rex_message",
@@ -252,7 +320,7 @@ export default function child(pi: ExtensionAPI): void {
     },
   });
 
-  if (task.sharedRecord)
+  if (task.sharedRecord && task.policy?.record !== "none")
     pi.registerTool({
       name: "rex_record",
       label: "Shared record",
@@ -264,6 +332,7 @@ export default function child(pi: ExtensionAPI): void {
       }),
       async execute(_id, { append }) {
         if (append === undefined) return reply(optionalJson(record) ?? []);
+        if (task.policy?.record === "read") throw new Error("Read-only record");
         if (!append.trim()) throw new Error("Empty note");
         post({ kind: "note", text: append });
         return reply({ queued: true });

@@ -1,6 +1,6 @@
 import { execFileSync, spawn } from "node:child_process";
-import { createHash } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -23,14 +23,16 @@ import {
   readConfig,
   validateName,
 } from "./config.ts";
-import { executionCommand, isExecution, type Execution } from "./execution.ts";
+import { executionCommand } from "./execution.ts";
+import { validOptions, type Options } from "./options.ts";
+import { prepareWorkspace, changes } from "./workspace.ts";
 
 interface TerminalLocation {
   rexSession: string;
   terminal: string;
 }
 
-export interface Task {
+export interface Task extends Options {
   version: 1;
   name: string;
   rexSession: string;
@@ -38,7 +40,8 @@ export interface Task {
   model: string;
   thinking: Thinking;
   text: string;
-  execution?: Execution;
+  assignment?: string;
+  importHistory?: boolean;
   persistent?: boolean;
   sharedRecord?: boolean;
   sendTo?: string[];
@@ -101,7 +104,11 @@ export function parseTask(value: unknown): Task {
       /^[^/\x00]+\/[^\x00]+$/.test(value.model) &&
       thinkingLevels.some((level) => value.thinking === level) &&
       typeof value.text === "string" &&
-      (value.execution === undefined || isExecution(value.execution)) &&
+      validOptions(value) &&
+      (value.importHistory === undefined || value.importHistory === true) &&
+      (value.assignment === undefined ||
+        (typeof value.assignment === "string" &&
+          uuid.test(value.assignment))) &&
       [value.persistent, value.sharedRecord].every(
         (v) => v === undefined || typeof v === "boolean",
       ) &&
@@ -130,7 +137,7 @@ export function piCommand(
     `PI_CODING_AGENT_DIR=${profile}`,
     "PI_PACKAGE_DIR=",
     "PI_PROGRAM_STATUS=1",
-    `PATH=${env.PATH ?? ""}`,
+    ...(task.environment ? [] : [`PATH=${env.PATH ?? ""}`]),
     executable(command[0]!, env),
     ...command.slice(1),
     "--extension",
@@ -156,6 +163,9 @@ export function piCommand(
       cwd: task.cwd,
       session,
       rexSession: task.rexSession,
+      overlay: task.workspace?.mode === "overlay",
+      ...(task.resources && { resources: task.resources }),
+      ...(task.environment && { environment: task.environment }),
     },
     argv,
   );
@@ -297,6 +307,20 @@ async function launch(
       throw new Error("Task does not match this Rex session");
 
     const profile = agentDirectory();
+    if (task.importHistory) {
+      const sessionFile = join(directory, "session.jsonl");
+      const history = readFileSync(sessionFile, "utf8");
+      const end = history.indexOf("\n");
+      if (end < 0) throw new Error("Invalid imported Pi session");
+      const header: unknown = JSON.parse(history.slice(0, end));
+      if (!object(header) || header.type !== "session")
+        throw new Error("Invalid imported Pi session");
+      header.id = randomUUID();
+      header.cwd = task.cwd;
+      writeFileSync(sessionFile, JSON.stringify(header) + history.slice(end));
+    }
+    if (task.workspace)
+      task.cwd = await prepareWorkspace(directory, task.cwd, task.workspace);
     const argv = piCommand(
       readConfig(profile).piCommand,
       process.env,
@@ -335,7 +359,12 @@ export async function main(
 
     if (verb === "launch" && rexId(arg, "session") && location)
       await launch(id, root, arg, location);
-    else if (verb === "read" && (arg === "ready" || arg === "result"))
+    else if (verb === "read" && arg === "changes")
+      process.stdout.write(encodeFrame(await changes(join(root, id))));
+    else if (
+      verb === "read" &&
+      (arg === "ready" || arg === "result" || arg === "usage")
+    )
       process.stdout.write(
         encodeFrame(optionalJson(join(root, id, `${arg}.json`)) ?? null),
       );

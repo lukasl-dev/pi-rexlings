@@ -19,7 +19,9 @@ import {
   type Run,
   type Thinking,
 } from "./artifacts.ts";
+import { capabilities } from "./capabilities.ts";
 import { Channel, remotePath } from "./channel.ts";
+import { checkpoint, restoreCheckpoint } from "./checkpoints.ts";
 import {
   absolutePath,
   agentDirectory,
@@ -27,7 +29,6 @@ import {
   terminalName,
   type Config,
 } from "./config.ts";
-import type { Execution } from "./execution.ts";
 import {
   decodeFrame,
   encodeFrame,
@@ -43,9 +44,11 @@ import {
   type Envelope,
   type Mode,
 } from "./mail.ts";
+import { launchOptions, type Options } from "./options.ts";
 import { claimSession, sessionKey } from "./ownership.ts";
 import { SharedRecord } from "./record.ts";
 import { Rex, type Block } from "./rex.ts";
+import { Routing, type Trigger } from "./routing.ts";
 import {
   nixRuntimeStarting,
   runtimeBundle,
@@ -53,11 +56,13 @@ import {
   runtimeStartupMs,
 } from "./runtime.ts";
 import { prepareSession, type PiSession } from "./sessions.ts";
+import { enqueue, saveAnswer, taskStatus, taskText } from "./tasks.ts";
+import { readUsage } from "./usage.ts";
+import { changes, prepareWorkspace } from "./workspace.ts";
 
-export type Notification = Exclude<Envelope, { kind: "note" }>;
+export type Notification = Extract<Envelope, { kind: "report" | "message" }>;
 
-export interface Launch {
-  execution?: Execution;
+export interface Launch extends Options {
   piSession?: PiSession;
   persistent?: boolean;
   sharedRecord?: boolean;
@@ -109,10 +114,20 @@ function destinationKey({ rexSession, remoteHost }: Destination): string {
   return `${remoteHost ?? ""}/${rexSession}`;
 }
 
+function isIdle(run: Run): boolean {
+  return Boolean(
+    run.persistent &&
+      run.activity === "idle" &&
+      !run.assignment &&
+      !run.queue?.length,
+  );
+}
+
 export class Host {
   readonly owner: string;
   readonly root: string;
   readonly record: SharedRecord;
+  readonly #routing: Routing;
   problem: string | undefined;
 
   readonly #options: HostOptions;
@@ -142,6 +157,7 @@ export class Host {
     this.owner = sessionKey(options.session);
     this.root = join(this.#directory, "rexlings", "runs", this.owner);
     this.record = new SharedRecord(this.root);
+    this.#routing = new Routing(this.root);
   }
 
   get runs(): ReadonlyMap<string, Readonly<Run>> {
@@ -199,8 +215,13 @@ export class Host {
   }
 
   launch(input: Launch): Promise<Run> {
+    return this.#launch(input);
+  }
+
+  #launch(input: Launch, history?: string): Promise<Run> {
     return this.#serial(async () => {
       if (this.#state.kind !== "active") throw new Error("Host not active");
+      const options = launchOptions(input);
 
       let cwd: string;
       if (input.host !== undefined) {
@@ -266,7 +287,8 @@ export class Host {
         cwd,
         model: input.model,
         thinking: input.thinking,
-        ...(input.execution !== undefined && { execution: input.execution }),
+        ...options,
+        ...(input.task && { assignment: randomUUID() }),
         persistent: input.persistent ?? false,
         sharedRecord: input.sharedRecord ?? false,
         sendTo,
@@ -288,23 +310,37 @@ export class Host {
         cancelled: false,
         delivered: false,
         phase: "starting",
+        ...(input.persistent && { activity: "starting" as const }),
         status: null,
         problem: null,
         result: null,
       };
       const task = parseTask({
         ...common,
+        ...(history && { importHistory: true }),
         text: !input.task
           ? ""
           : `${input.task}\n\nYou are a delegated child. ` +
             "Do not launch agents. Do not push, merge, deploy or remove " +
             "worktrees unless the task explicitly authorizes it. " +
-            "Give your final answer normally; it is delivered automatically. " +
+            (input.resultSpec
+              ? "Finish with rex_submit. "
+              : "Give your final answer normally; delivery is automatic. ") +
             "Use caller_ping if blocked.\n",
       });
 
       const directory = join(this.root, run.id);
       privateDirectory(directory);
+      if (run.assignment)
+        atomicJson(join(directory, "task-" + run.assignment + ".json"), {
+          text: input.task,
+          priority: 0,
+          created: run.created,
+        });
+      if (task.workspace && !bundle) {
+        cwd = await prepareWorkspace(directory, cwd, task.workspace);
+        run.cwd = task.cwd = cwd;
+      }
       const plan = bundle
         ? {
             kind: "remote" as const,
@@ -340,7 +376,13 @@ export class Host {
         if (this.#options.config.terminal.mute)
           await rex.muteTab(rexSession, location.window).catch(() => {});
         if (plan.kind === "remote")
-          await this.#feedTask(rex, run, location.terminal, plan.frame);
+          await this.#feedTask(
+            rex,
+            run,
+            location.terminal,
+            plan.frame,
+            history,
+          );
         this.#update(run, { phase: "running" });
       } catch (error) {
         // Neither an unanswered create nor a partial task feed can be replayed.
@@ -352,22 +394,117 @@ export class Host {
     });
   }
 
+  assign(target: string, text: string, priority = 0) {
+    return this.#serial(async () => {
+      const run = this.#find(target);
+      const { id, queue } = enqueue(
+        join(this.root, run.id),
+        run,
+        text,
+        priority,
+      );
+      this.#update(run, { queue });
+      this.#wake();
+      return { id, agent: run.id, phase: "queued" };
+    });
+  }
+
+  task(target: string, id: string) {
+    const run = this.#find(target);
+    return taskStatus(join(this.root, run.id), run, id);
+  }
+
+  group(name: string, members?: string[]) {
+    if (members) {
+      const ids = members.map((m) => this.#find(m).id);
+      this.#routing.group(name, ids);
+      return { name, members: [...new Set(ids)] };
+    }
+    return { name, members: this.#routing.members(name) };
+  }
+
+  subscribe(agent: string, source: string, events: Trigger[]) {
+    const target = this.#find(agent);
+    const sender = this.#find(source);
+    if (
+      events.length &&
+      (!target.persistent ||
+        target.phase === "finished" ||
+        sender.phase === "finished")
+    )
+      throw new Error("Expected live agents and a persistent subscriber");
+    this.#routing.subscribe({ source: sender.id, target: target.id, events });
+  }
+
+  async capabilities(host?: string, session?: string) {
+    const env = this.#options.env ?? process.env;
+    if (host === undefined) return capabilities(env);
+    if (!rexId(session, "session"))
+      throw new Error("Expected remote session ID");
+    const { rex } = await this.#identify(host);
+    return capabilities(env, { rex, session });
+  }
+
+  async inspect(agent: string, artifact: "changes" | "usage") {
+    const run = this.#find(agent);
+    if (run.remoteHost) {
+      await this.#verifyRemote(run);
+      return this.#readRemote(run, artifact);
+    }
+    const directory = join(this.root, run.id);
+    return artifact === "changes" ? changes(directory) : readUsage(directory);
+  }
+
+  checkpoint(agent: string, workspace = false, suspend = false) {
+    return this.#serial(async () => {
+      const run = this.#find(agent);
+      if (run.remoteHost) throw new Error("Expected a local agent");
+      if (run.phase !== "finished")
+        await this.#observe(run, await this.#snapshot(run));
+      if (run.queue?.length || (run.assignment && run.phase !== "finished"))
+        throw new Error("Finish pending tasks before checkpointing");
+      const saved = await checkpoint(this.root, run, workspace);
+      if (suspend && run.phase !== "finished") {
+        await this.#cancelRun(run, this.#snapshot(run));
+        this.#wake();
+        const closed = this.#runs.get(run.id);
+        return { ...saved, suspended: closed?.result?.outcome === "cancelled" };
+      }
+      return saved;
+    });
+  }
+
+  async restore(
+    id: string,
+    task?: string,
+    destination?: { host: string; session: string; cwd: string },
+  ) {
+    const saved = await restoreCheckpoint(this.root, id, task, !!destination);
+    if (!destination) return this.launch(saved);
+    const { piSession, ...launch } = saved;
+    if (piSession?.mode !== "clone") throw new Error("No history to migrate");
+    return this.#launch({ ...launch, ...destination }, piSession.source);
+  }
+
   message(
     target: string,
     text: string,
     mode: Mode = "followUp",
   ): Promise<void> {
     return this.#serial(async () => {
-      const run = this.#find(target);
       if (!text.trim() || text.length > messageLimit)
         throw new Error("Invalid message");
-      await this.#send(run, {
-        kind: "message",
-        id: randomUUID(),
-        from: "parent",
-        text,
-        mode,
-      });
+      const members = target.startsWith("@")
+        ? this.#routing.members(target.slice(1))
+        : [target];
+      for (const member of members)
+        await this.#send(this.#find(member), {
+          kind: "message",
+          id: randomUUID(),
+          from: "parent",
+          text,
+          mode,
+        });
     });
   }
 
@@ -462,6 +599,7 @@ export class Host {
   #restore(delivered: ReadonlySet<string>): void {
     this.#delivered = delivered;
     privateDirectory(this.root);
+    this.#routing.load();
     for (const entry of readdirSync(this.root, { withFileTypes: true })) {
       if (!entry.isDirectory() || !uuid.test(entry.name)) continue;
       const value = optionalJson(join(this.root, entry.name, "run.json"));
@@ -480,7 +618,7 @@ export class Host {
         const path = join(directory, file);
         const event = parseEvent(optionalJson(path), run.id);
         if (delivered.has(event.id)) rmSync(path);
-        else if (event.kind !== "note")
+        else if (event.kind === "report" || event.kind === "message")
           this.#pending.set(event.id, { run, event });
       }
 
@@ -527,6 +665,7 @@ export class Host {
     run: Run,
     terminal: string,
     frame: string,
+    history?: string,
   ): Promise<void> {
     const started = Date.now();
     let startupMs = 5_000;
@@ -543,6 +682,14 @@ export class Host {
           "Rexlings launcher not ready: " + screen.trim().slice(0, 500),
         );
       await delay(60);
+    }
+    if (history) {
+      const ready = await this.#readReady(run);
+      if (!ready?.remoteDirectory) throw new Error("Missing import directory");
+      await rex.copy(
+        history,
+        ":" + join(ready.remoteDirectory, "session.jsonl"),
+      );
     }
     for (let start = 0; start < frame.length; start += 16_384)
       await rex.write(
@@ -603,23 +750,33 @@ export class Host {
     });
   }
 
+  async #verifyRemote(run: Run): Promise<void> {
+    if (!run.remoteHost) return;
+    const { instance, hostId } = await this.#identify(run.remoteHost);
+    if (run.instance !== instance || run.remoteHostId !== hostId)
+      throw new Error("Remote Rex identity changed");
+  }
+
   async #send(run: Run, command: Command): Promise<void> {
     if (this.#stopping || run.phase === "finished" || run.cancelled)
       throw new Error(`${run.name} is not available`);
-    if (run.remoteHost) {
-      const { instance, hostId } = await this.#identify(run.remoteHost);
-      if (run.instance !== instance || run.remoteHostId !== hostId)
-        throw new Error("Remote Rex identity changed");
-    }
+    await this.#verifyRemote(run);
 
     const channel = await this.#channel(run);
     const sent = (run.sent ?? 0) + 1;
     await channel.send(sent, command);
-    const wakes =
-      run.phase === "interrupted" &&
-      command.kind === "message" &&
-      command.mode !== "nextTurn";
-    this.#update(run, { sent, ...(wakes && { phase: "running" }) });
+    const active =
+      command.kind === "assign" ||
+      (command.kind === "message" && command.mode !== "nextTurn");
+    this.#update(run, {
+      sent,
+      ...(active && run.phase === "interrupted" && { phase: "running" }),
+      ...(active && run.activity && { activity: "working" }),
+      ...(command.kind === "assign" && {
+        assignment: command.id,
+        queue: run.queue!.slice(1),
+      }),
+    });
   }
 
   async #exchange(run: LiveRun, live: boolean): Promise<void> {
@@ -628,14 +785,26 @@ export class Host {
     for await (const event of channel.events(run.id, run.received ?? 0)) {
       if (this.#stopping) return;
       switch (event.kind) {
+        case "activity":
+          this.#update(run, { activity: event.state });
+          break;
         case "report":
           if (run.persistent) {
             await channel.collect(event.result.outputs);
+            if (event.result.assignment === run.assignment && run.assignment) {
+              saveAnswer(join(this.root, run.id), event.result);
+              this.#update(run, { assignment: null });
+            }
+            this.#update(run, { activity: "idle" });
             this.#notify(run, event);
+            await this.#route(run, event.result, event.id);
           }
           break;
         case "note":
-          if (run.sharedRecord)
+          if (
+            run.sharedRecord &&
+            (!run.policy?.record || run.policy.record === "write")
+          )
             this.record.append(event.id, run.name, event.text);
           break;
         case "message":
@@ -657,12 +826,48 @@ export class Host {
       this.#update(run, { received: (run.received ?? 0) + 1 });
     }
 
-    if (live && run.sharedRecord) {
+    const next = run.queue?.[0];
+    if (live && next && !run.assignment && run.activity === "idle") {
+      const text = taskText(join(this.root, run.id), next.id);
+      await this.#send(run, { kind: "assign", id: next.id, text });
+    }
+
+    if (live && run.sharedRecord && run.policy?.record !== "none") {
       const notes = this.record.read();
       const recordHead = notes.at(-1)?.id;
       if (recordHead && recordHead !== run.recordHead) {
         await this.#send(run, { kind: "record", notes });
         this.#update(run, { recordHead });
+      }
+    }
+  }
+
+  async #route(run: Run, result: ChildResult, id: string) {
+    const targets = this.#routing.targets(
+      run.id,
+      result.outcome,
+      Boolean(result.outputs?.length),
+    );
+    for (const agent of targets) {
+      const target = this.#runs.get(agent);
+      if (!target || target.cancelled || target.phase === "finished") continue;
+      try {
+        await this.#send(target, {
+          kind: "message",
+          id,
+          from: "parent",
+          mode: "followUp",
+          text:
+            "Subscribed event: " +
+            JSON.stringify({
+              agent: run.name,
+              outcome: result.outcome,
+              outputs: result.outputs,
+              assignment: result.assignment,
+            }),
+        });
+      } catch (error) {
+        this.problem = "Event delivery failed: " + detail(error);
       }
     }
   }
@@ -766,7 +971,10 @@ export class Host {
     return { rex, instance, hostId };
   }
 
-  async #readRemote(run: Run, artifact: "ready" | "result"): Promise<unknown> {
+  async #readRemote(
+    run: Run,
+    artifact: "ready" | "result" | "usage" | "changes",
+  ): Promise<unknown> {
     if (!run.runtime)
       throw new Error("This run has no destination runtime recorded");
     const screen = await this.#server(run.remoteHost).readCommand(
@@ -912,7 +1120,7 @@ export class Host {
           ? "session closed"
           : "block closed";
 
-    if (!snapshot.missing && !run.cancelled && !cancelling)
+    if ((!snapshot.missing || !run.remoteHost) && !run.cancelled && !cancelling)
       await this.#exchange(run, exit === null);
     if (exit === null) {
       this.#update(run, {
@@ -926,13 +1134,17 @@ export class Host {
 
     // Only terminal reports require Rex to confirm exit.
     const result = await this.#collectResult(run, exit, snapshot.missing);
+    this.#finishAssignment(run, result);
+    const idle = isIdle(run) && result.outcome === "completed";
     this.#update(run, {
       terminal,
       window,
       phase: "finished",
+      ...(idle && { delivered: true }),
       result,
       problem: null,
     });
+    if (!idle) await this.#route(run, result, run.id);
   }
 
   async #collectResult(
@@ -942,21 +1154,25 @@ export class Host {
   ): Promise<ChildResult> {
     if (run.cancelled)
       return childResult(run.id, "cancelled", "Cancelled by parent");
-    const fallback = childResult(
-      run.id,
-      "failed",
-      `Rex child ended without a result (${exit})`,
-    );
+    const idle = isIdle(run) && (!missing || !run.remoteHost);
+    const fallback = idle
+      ? childResult(run.id, "completed", "Persistent agent closed while idle")
+      : childResult(
+          run.id,
+          "failed",
+          `Rex child ended without a result (${exit})`,
+        );
     const file = join(this.root, run.id, "result.json");
     if (!run.remoteHost) {
       try {
         const payload = optionalJson(file);
         return payload === undefined ? fallback : parseResult(payload, run.id);
       } catch (error) {
-        return {
-          ...fallback,
-          text: "Cannot read child report: " + detail(error),
-        };
+        return childResult(
+          run.id,
+          "failed",
+          "Cannot read child report: " + detail(error),
+        );
       }
     }
 
@@ -977,6 +1193,12 @@ export class Host {
     return result;
   }
 
+  #finishAssignment(run: Run, result: ChildResult) {
+    if (!run.assignment) return;
+    result.assignment = run.assignment;
+    saveAnswer(join(this.root, run.id), result);
+  }
+
   async #cancelRun(
     run: Run,
     snapshot: Snapshot | Promise<Snapshot>,
@@ -990,10 +1212,12 @@ export class Host {
           "No confirmed block ID; Rex may still be starting the child",
         );
       await this.#server(run.remoteHost).close(run.rexSession, block);
+      const result = childResult(run.id, "cancelled", "Cancelled by parent");
+      this.#finishAssignment(run, result);
       this.#update(run, {
         phase: "finished",
         problem: null,
-        result: childResult(run.id, "cancelled", "Cancelled by parent"),
+        result,
       });
     } catch (error) {
       this.#update(run, {

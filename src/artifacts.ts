@@ -8,7 +8,7 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { object } from "./config.ts";
-import { isExecution, type Execution } from "./execution.ts";
+import { validOptions, type Options } from "./options.ts";
 
 const outcomes = ["completed", "failed", "cancelled", "help"] as const;
 
@@ -38,16 +38,27 @@ export interface ChildResult {
   text: string;
   session: string | null;
   outputs?: string[];
+  assignment?: string;
+  data?: unknown;
 }
 
 const livePhases = ["starting", "running", "interrupted", "uncertain"] as const;
 
 export type LivePhase = (typeof livePhases)[number];
 
+const activities = ["starting", "working", "idle"] as const;
+
+export type Activity = (typeof activities)[number];
+
 export const uuid =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
-interface Agent {
+export interface PendingTask {
+  id: string;
+  priority: number;
+}
+
+interface Agent extends Options {
   version: 1;
   id: string;
   owner: string;
@@ -65,7 +76,9 @@ interface Agent {
   runtime?: string;
   remoteDirectory?: string;
 
-  execution?: Execution;
+  activity?: Activity;
+  assignment?: string | null;
+  queue?: PendingTask[];
   persistent?: boolean;
   sharedRecord?: boolean;
   sendTo?: string[];
@@ -169,6 +182,8 @@ export function parseResult(value: unknown, id: string): ChildResult {
     value.id === id &&
     outcomes.some((outcome) => outcome === value.outcome) &&
     typeof value.text === "string" &&
+    (value.assignment === undefined ||
+      (typeof value.assignment === "string" && uuid.test(value.assignment))) &&
     (value.session === null || typeof value.session === "string") &&
     (value.outputs === undefined ||
       (isStringArray(value.outputs) &&
@@ -194,7 +209,20 @@ export function parseRun(
     [value.remoteDirectory, value.sessionFile, value.recordHead].every(
       (v) => v === undefined || typeof v === "string",
     ) &&
-    (value.execution === undefined || isExecution(value.execution)) &&
+    validOptions(value) &&
+    (value.activity === undefined ||
+      activities.some((a) => a === value.activity)) &&
+    (value.assignment == null ||
+      (typeof value.assignment === "string" && uuid.test(value.assignment))) &&
+    (value.queue === undefined ||
+      (Array.isArray(value.queue) &&
+        value.queue.every(
+          (q) =>
+            object(q) &&
+            typeof q.id === "string" &&
+            uuid.test(q.id) &&
+            Number.isSafeInteger(q.priority),
+        ))) &&
     [value.persistent, value.sharedRecord].every(
       (v) => v === undefined || typeof v === "boolean",
     ) &&

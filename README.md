@@ -40,8 +40,8 @@ closes only the child’s block. `/reload` resumes supervision.
 
 ## Execution backends
 
-Set `execution` on each `rex_subagent` call. The selected backend wraps the
-whole Pi process, including its tools, for the lifetime of the agent.
+Set `execution` on each `rex_subagent` call. By default the backend wraps
+the whole Pi process, including its tools, for the lifetime of the agent.
 Omitting it is equivalent to `{"backend":"native"}`. No host profiles are
 required. Install the selected backend on the destination Linux machine.
 Rexlings does not retry failed launches natively.
@@ -85,6 +85,79 @@ Bubblewrap leaves host files readable and host sockets visible. The VM has
 its own kernel but shares **writable host files** through virtiofs. All
 backends have access to the Pi profile and its credentials.
 
+### Per-agent environments
+
+Use `rex_capabilities` with `{}` locally or `{host, session}` for a remote
+Rex session ID. It reports CPU availability, memory, GPU PCI IDs, installed
+commands and OS prerequisites. Installation does not prove a launch will
+succeed. Check access before running a probe on another host.
+
+For example, to keep Pi online while running tests without a network:
+
+```json
+{
+  "task": "Run the tests and explain any failures.",
+  "workspace": { "mode": "snapshot" },
+  "execution": {
+    "backend": "bubblewrap",
+    "scope": "workload",
+    "writable": true,
+    "network": false
+  },
+  "resources": { "cpu": 2, "memoryMiB": 4096, "swapMiB": 0, "tasks": 256 },
+  "budget": { "durationSeconds": 1800, "turns": 100, "costUsd": 10 }
+}
+```
+
+`resources` creates an outer systemd user scope. `cpu` is aggregate CPU
+time in cores, so 1.5 means 150%. Combine this with native, Bubblewrap or
+microVM execution, not another systemd scope.
+
+`environment: {"flake":".#research","locked":true}` runs Pi via
+`nix develop` inside the selected backend. Nix never writes the lockfile.
+By default it cannot update the lock either. Pin the source and commit
+its lockfile for reproducibility. Only run trusted flakes: shell hooks
+execute wherever Pi runs, including on the host in workload mode.
+
+With Bubblewrap `scope: "workload"`, Pi and its provider stay on the host.
+Shell and text file operations run in fresh sandboxes with the workspace,
+system tools, Nix store and a temporary home. Only Nix store PATH entries
+are inherited. Writes and edits require `writable: true`. Alternate tools
+such as host grep and `rex_publish` are blocked. Pi extensions themselves
+are **not** sandboxed. Use trusted extensions and workspaces.
+
+### Workspaces
+
+`workspace.mode` chooses the starting directory on the destination:
+
+- `shared` (default) uses `cwd` directly. `readonly` uses read-only
+  Bubblewrap. `overlay` uses whole-agent Bubblewrap with a temporary
+  writable layer; publish files before closing the agent.
+- `empty` starts in a new directory. `snapshot` copies regular Git-visible
+  files, including dirty and untracked files, without Git metadata or
+  links. Common credential names are excluded, not all possible secrets.
+- `worktree` creates a detached Git checkout at `workspace.base` (default
+  `HEAD`). It does not include uncommitted changes. This modifies the
+  repository's worktree registrations and requires permission to do so.
+
+`rex_changes` takes `{agent}` and returns a Git patch against the initial
+snapshot or worktree, not the current index. Patches over 128 KiB are
+marked truncated. Workspaces other than overlays remain for inspection.
+Remove detached checkouts with `git worktree remove` when no longer needed.
+
+### Accounting and progress
+
+`rex_usage` takes `{agent}` and reports active time, model tokens and
+estimated cost, turns, tool calls, errors, Pi CPU time and peak RSS. The
+process counters do not include every child process. Long silences,
+repeated tool calls and consecutive errors are diagnostic signals only.
+
+`budget` limits `durationSeconds`, `idleSeconds` without progress during
+work, `turns`, `toolCalls` and `costUsd`. Limits accumulate per run across
+assignments; time waiting between tasks does not count. Reaching a limit
+stops the agent. These are sampled or event-driven limits, not hard billing
+caps. Provider usage can arrive late or omit cost information.
+
 ## Persistent agents
 
 Set `persistent: true` on `rex_subagent` to keep the child open after it
@@ -107,6 +180,46 @@ its block ends the process; resuming the parent does not restart it.
 While the parent is away, children can finish work. Routing, record updates
 and report collection resume when the parent returns.
 
+### Assignments and results
+
+Use `rex_assign` for separate tasks and `rex_message` for conversation.
+For example, `{"agent":"moss-fox","task":"Review the patch","priority":2}`
+queues one task and returns its ID. Up to 128 tasks can wait per agent.
+Higher integer priorities run first; equal priorities preserve insertion
+order. A task in progress is not preempted. The parent dispatches work
+when it observes an idle agent. Closing an idle agent does not supersede
+its last completed task with a failure.
+
+The launch task also has an assignment ID. Reports arrive automatically.
+Use `rex_task` with `{agent, id}` to retrieve a particular task and its
+answer. To require structured results, include this in `rex_subagent`:
+
+```json
+{
+  "task": "Count the failing tests in test.log.",
+  "policy": { "tools": ["read"], "publish": false, "record": "none" },
+  "result": {
+    "schema": {
+      "type": "object",
+      "properties": { "count": { "type": "integer" } },
+      "required": ["count"],
+      "additionalProperties": false
+    }
+  }
+}
+```
+
+The child must submit an object via `rex_submit` for each successful task.
+The validated object appears in `result.data`. Schemas support objects,
+arrays, scalar types and string enums, not references or patterns. The
+schema limit is 16 KiB; the submission limit is 64 KiB.
+
+`policy.tools` is an optional Pi tool allowlist. `caller_ping` and required
+`rex_submit` remain available. `policy.publish: false` disables publication;
+`policy.record` restricts an enabled shared record to `none`, `read` or
+`write` (read and append). These are launch-time grants, not filesystem
+permissions. Granting a shell can allow much more than granting `read`.
+
 ### Messages
 
 Use `rex_subagents_list` to get an agent ID or terminal name. The task label
@@ -128,6 +241,19 @@ reverse direction. A child calls `rex_message` with `{}` to list targets.
 Task reports and `caller_ping` blocker reports are automatic, independent
 of these grants. Grants control Rexlings, not shell or filesystem access.
 
+### Groups and subscriptions
+
+`rex_group` with `{"name":"audit","members":["moss-fox","blue-elk"]}`
+replaces membership. Omit `members` to inspect or pass `[]` to remove it.
+Groups store run IDs. Use `rex_message` with `to: "@audit"` to broadcast
+from the parent. Delivery is sequential, not an atomic group operation.
+
+`rex_subscribe` with `{agent, source, events}` wakes a persistent agent
+on `completed`, `failed`, `help` or `artifact_published` reports. It sends
+metadata, not report text, files or peer grants. Replace the event list
+for a pair or pass `[]` to unsubscribe. Cycles are rejected. Groups and
+subscriptions survive parent reloads.
+
 ### Pi history
 
 `session` selects a Rex destination. `piSession` selects local Pi history:
@@ -140,8 +266,27 @@ of these grants. Grants control Rexlings, not shell or filesystem access.
 - `fork` copies the branch **before** the user message at `entryId`.
 
 Clone and fork accept `source: "current"` or an absolute Pi session path.
-Use `sessionFile` from the agent list for a local child. Remote launches
-start fresh; the parent does not transfer conversation history.
+Use `sessionFile` from the agent list for a local child. Ordinary remote
+launches start fresh.
+
+### Checkpoints and branches
+
+`rex_checkpoint` takes `{agent, workspace?, suspend?}`. The agent must be
+local, idle with an empty queue or successfully finished. `workspace: true`
+saves a snapshot; otherwise local branches reuse the original directory.
+Overlays cannot be checkpointed. `suspend: true` saves first, then closes
+the live block. Check `suspended` for confirmation.
+
+`rex_restore` takes `{checkpoint, task?}`. Each restore starts a separate
+persistent agent with a fresh session ID and, if saved, a private workspace
+copy. It retains the model, thinking, execution, resources, policy and
+budget settings, not spent usage, messaging grants or Nix environment.
+This restores conversation history, not a running process or open sockets.
+
+For a history-only checkpoint, an explicit `destination` with `host`,
+`session` and absolute `cwd` transfers the saved conversation to another
+Rex server. It can contain sensitive prompts and tool output. Only do this
+with permission. Workspace files and provider credentials are not copied.
 
 ### Shared record and artefacts
 

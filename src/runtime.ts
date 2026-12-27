@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { gzipSync } from "node:zlib";
 import { uuid } from "./artifacts.ts";
 import { inspectTerminal } from "./launch.ts";
 
@@ -13,6 +14,11 @@ const sources = [
   "outputs.ts",
   "ownership.ts",
   "mail.ts",
+  "options.ts",
+  "policy.ts",
+  "usage.ts",
+  "workspace.ts",
+  "workload.ts",
 ];
 
 export function runtimeBundle(): { digest: string; payload: string } {
@@ -21,8 +27,6 @@ export function runtimeBundle(): { digest: string; payload: string } {
       readFileSync(new URL(name, import.meta.url)).toString("base64"),
     ),
   );
-  if (Buffer.byteLength(payload) > 64 * 1024)
-    throw new Error("Rexlings runtime exceeds its argv budget");
   return {
     digest: createHash("sha256").update(payload).digest("hex"),
     payload,
@@ -41,7 +45,7 @@ async function bootstrap(
   const { join, resolve } = require("node:path") as typeof import("node:path");
   const { homedir } = require("node:os") as typeof import("node:os");
   const { pathToFileURL } = require("node:url") as typeof import("node:url");
-  const [digest, mode, id, arg, payload] = process.argv.slice(1);
+  const [digest, mode, id, arg, compressed] = process.argv.slice(1);
   if (
     !digest ||
     !/^[a-f0-9]{64}$/.test(digest) ||
@@ -53,7 +57,14 @@ async function bootstrap(
   const hash = (text: string) =>
     createHash("sha256").update(text).digest("hex");
   let location: ReturnType<typeof inspectTerminal> | undefined;
+  let payload: string | undefined;
   if (mode === "launch") {
+    const zlib = require("node:zlib") as typeof import("node:zlib");
+    payload = zlib
+      .gunzipSync(Buffer.from(compressed ?? "", "base64"), {
+        maxOutputLength: 1024 * 1024,
+      })
+      .toString("utf8");
     if (!payload || hash(payload) !== digest)
       throw new Error("Runtime bundle does not match its digest");
     const { execFileSync } =
@@ -90,6 +101,10 @@ async function bootstrap(
 
   const expected =
     mode === "launch" ? (JSON.parse(payload!) as string[]) : undefined;
+  // The previous runtime ended at mail.ts. A recovered run still names
+  // that exact bundle; the digest below must match all of its sources.
+  if (!expected && !fs.existsSync(join(directory, "options.ts")))
+    names = names.slice(0, names.indexOf("mail.ts") + 1);
   const actual = names.map((name, i) => {
     const path = join(directory, name);
     if (expected && !fs.existsSync(path)) {
@@ -163,6 +178,9 @@ export function runtimeCommand(
   arg: string,
   payload?: string,
 ): string[] {
+  const packed = payload && gzipSync(payload).toString("base64");
+  if (packed && packed.length > 64 * 1024)
+    throw new Error("Rexlings runtime exceeds its argv budget");
   const code = `(${bootstrap.toString()})(
     ${JSON.stringify(sources)}, (${inspectTerminal.toString()}), ${uuid}
   ).catch(error => { console.error(error.message); process.exitCode = 1; });`;
@@ -177,6 +195,6 @@ export function runtimeCommand(
     mode,
     id,
     arg,
-    ...(payload ? [payload] : []),
+    ...(packed ? [packed] : []),
   ];
 }

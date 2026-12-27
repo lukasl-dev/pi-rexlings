@@ -26,6 +26,7 @@ export interface Note {
 }
 
 export type Event =
+  | { kind: "activity"; state: "idle" | "working" }
   | { kind: "report"; result: ChildResult }
   | { kind: "message"; to: string; text: string; mode: Mode }
   | { kind: "note"; text: string };
@@ -33,6 +34,7 @@ export type Event =
 export type Envelope = Event & { id: string };
 
 export type Command =
+  | { kind: "assign"; id: string; text: string }
   | { kind: "message"; from: string; text: string; mode: Mode; id: string }
   | { kind: "permissions"; sendTo: string[] }
   | { kind: "record"; notes: readonly Note[] };
@@ -94,6 +96,11 @@ export function parseEvent(value: unknown, agent: string): Envelope {
   if (!object(value) || typeof value.id !== "string" || !uuid.test(value.id))
     throw new Error("Invalid child event");
   const { id, kind, text, to, mode } = value;
+  if (
+    kind === "activity" &&
+    (value.state === "idle" || value.state === "working")
+  )
+    return { id, kind, state: value.state };
   if (kind === "report")
     return { id, kind, result: parseResult(value.result, agent) };
   if (typeof text === "string" && text.trim()) {
@@ -112,6 +119,15 @@ export function parseEvent(value: unknown, agent: string): Envelope {
 export function parseCommand(value: unknown): Command {
   if (!object(value)) throw new Error("Invalid Rexlings command");
   const { kind, id, from, text, mode, sendTo, notes } = value;
+  if (
+    kind === "assign" &&
+    typeof id === "string" &&
+    uuid.test(id) &&
+    typeof text === "string" &&
+    text.trim() &&
+    text.length <= messageLimit
+  )
+    return { kind, id, text };
   if (kind === "permissions" && isStringArray(sendTo)) return { kind, sendTo };
   if (kind === "record" && Array.isArray(notes) && notes.every(isNote))
     return { kind, notes };
