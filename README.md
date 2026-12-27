@@ -38,6 +38,53 @@ or exact, unique name as `session`. Results arrive automatically; don’t poll.
 `/rexlings interrupt <name-or-id>` sends Escape. `/rexlings cancel <name-or-id>`
 closes only the child’s block. `/reload` resumes supervision.
 
+## Execution backends
+
+Set `execution` on each `rex_subagent` call. The selected backend wraps the
+whole Pi process, including its tools, for the lifetime of the agent.
+Omitting it is equivalent to `{"backend":"native"}`. No host profiles are
+required. Install the selected backend on the destination Linux machine.
+Rexlings does not retry failed launches natively.
+
+For example, to run tests with a CPU and memory budget:
+
+```json
+{
+  "task": "Run the test suite and summarise failures.",
+  "execution": {
+    "backend": "systemd",
+    "cpuPercent": 200,
+    "memoryMiB": 4096,
+    "swapMiB": 0,
+    "tasks": 256
+  }
+}
+```
+
+- **systemd** creates a transient user scope with `systemd-run`. All limits
+  are optional integers. 100% is one CPU of aggregate time, not affinity.
+  `tasks` counts threads too. Zero swap disables swapping for the scope.
+  Requires a user manager and the corresponding cgroup v2 controllers.
+  External services such as the Nix daemon are outside the budget.
+- **Bubblewrap**: `{"backend":"bubblewrap","writable":true}`. Requires
+  `bwrap` and user namespaces. The host filesystem is mounted read-only
+  except for the Pi profile, resumed session and, with `writable: true`,
+  the working directory. A read-only workspace cannot overlap writable
+  state. The host network is shared by default. `network: false` also
+  cuts off network access for the model provider.
+- **microVM**: `{"backend":"microvm","cpus":2,"memoryMiB":4096}`.
+  Requires KVM, `muvm` (tested with 0.6.0), GNU `env` and Node 22.18+.
+  Each launch boots a fresh guest with the first requested CPUs from the
+  allowed set (default one) and 2048 MiB RAM by default (minimum 512).
+  These size the guest, not the host-side VM overhead. Use profile-based
+  credentials: arbitrary host environment variables are not forwarded.
+  Guest loopback and Unix sockets are distinct from the host’s.
+
+**Use trusted agents.** A systemd scope controls resources, not access.
+Bubblewrap leaves host files readable and host sockets visible. The VM has
+its own kernel but shares **writable host files** through virtiofs. All
+backends have access to the Pi profile and its credentials.
+
 ## Persistent agents
 
 Set `persistent: true` on `rex_subagent` to keep the child open after it
@@ -143,7 +190,7 @@ shows an in-app notice when a tab is muted. If muting fails, the child still
 runs and reports normally.
 
 Run files stay under `rexlings/runs/` on the parent and `rexlings/incoming/`
-on the remote host. Children are not sandboxed.
+on the remote host.
 
 ## Development
 
@@ -154,3 +201,4 @@ npm run test:integration
 ```
 
 Integration tests use disposable local Rex servers and Pi profiles.
+Set `PI_REXLINGS_TEST_BACKENDS=1` to exercise all three Linux backends.

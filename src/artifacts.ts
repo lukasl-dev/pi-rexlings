@@ -8,6 +8,7 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { object } from "./config.ts";
+import { isExecution, type Execution } from "./execution.ts";
 
 const outcomes = ["completed", "failed", "cancelled", "help"] as const;
 
@@ -64,6 +65,7 @@ interface Agent {
   runtime?: string;
   remoteDirectory?: string;
 
+  execution?: Execution;
   persistent?: boolean;
   sharedRecord?: boolean;
   sendTo?: string[];
@@ -192,6 +194,7 @@ export function parseRun(
     [value.remoteDirectory, value.sessionFile, value.recordHead].every(
       (v) => v === undefined || typeof v === "string",
     ) &&
+    (value.execution === undefined || isExecution(value.execution)) &&
     [value.persistent, value.sharedRecord].every(
       (v) => v === undefined || typeof v === "boolean",
     ) &&

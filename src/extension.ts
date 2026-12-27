@@ -32,6 +32,47 @@ const targetParam = Type.Object({
   target: Type.String({ description: "Run ID or generated terminal name" }),
 });
 
+const strict = { additionalProperties: false };
+const limit = (minimum = 1, maximum = 2 ** 31 - 1) =>
+  Type.Optional(Type.Integer({ minimum, maximum }));
+const executionSchema = Type.Union(
+  [
+    Type.Object({ backend: Type.Literal("native") }, strict),
+    Type.Object(
+      {
+        backend: Type.Literal("bubblewrap"),
+        writable: Type.Optional(Type.Boolean({ default: false })),
+        network: Type.Optional(Type.Boolean({ default: true })),
+      },
+      strict,
+    ),
+    Type.Object(
+      {
+        backend: Type.Literal("microvm"),
+        cpus: limit(1, 255),
+        memoryMiB: limit(512),
+      },
+      strict,
+    ),
+    Type.Object(
+      {
+        backend: Type.Literal("systemd"),
+        cpuPercent: limit(),
+        memoryMiB: limit(),
+        swapMiB: limit(0),
+        tasks: limit(),
+      },
+      strict,
+    ),
+  ],
+  {
+    description:
+      "Run Pi natively (default), in bwrap (read-only cwd by default), " +
+      "in muvm (writable host files), or in a systemd user scope " +
+      "(100% = one CPU). None protects secrets from untrusted agents.",
+  },
+);
+
 function result(value: unknown) {
   return {
     content: [{ type: "text" as const, text: JSON.stringify(value, null, 2) }],
@@ -52,6 +93,7 @@ function summary(run: Run) {
     window: run.window,
     cancelled: run.cancelled,
     problem: run.problem,
+    execution: run.execution ?? { backend: "native" },
     persistent: run.persistent ?? false,
     sendTo: run.sendTo ?? [],
     sharedRecord: run.sharedRecord ?? false,
@@ -212,6 +254,7 @@ export default function extension(pi: ExtensionAPI): void {
       "A launch acknowledgement is not a result. Do not poll.",
     ],
     parameters: Type.Object({
+      execution: Type.Optional(executionSchema),
       persistent: Type.Optional(
         Type.Boolean({
           description: "Keep Pi open between tasks and across parent exits.",
@@ -297,6 +340,7 @@ export default function extension(pi: ExtensionAPI): void {
         persistent: args.persistent ?? false,
         sharedRecord: args.sharedRecord ?? false,
         sendTo: args.sendTo ?? [],
+        ...(args.execution !== undefined && { execution: args.execution }),
         ...(args.task !== undefined && { task: args.task }),
         ...(args.piSession && { piSession: args.piSession }),
         ...(args.name && { name: args.name }),
@@ -460,7 +504,7 @@ export default function extension(pi: ExtensionAPI): void {
       const message =
         !verb || verb === "list"
           ? agentListText([...current().runs.values()])
-          : "Usage: /rexlings [list | doctor | interrupt <name> | cancel <name>]";
+          : "Usage: /rexlings [list | doctor | interrupt <id> | cancel <id>]";
       ctx.ui.notify(message, "info");
     },
   });

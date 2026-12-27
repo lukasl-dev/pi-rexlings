@@ -8,6 +8,8 @@ const sources = [
   "child.ts",
   "artifacts.ts",
   "config.ts",
+  "execution.ts",
+  "vm.ts",
   "outputs.ts",
   "ownership.ts",
   "mail.ts",

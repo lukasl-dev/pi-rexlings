@@ -23,6 +23,7 @@ import {
   readConfig,
   validateName,
 } from "./config.ts";
+import { executionCommand, isExecution, type Execution } from "./execution.ts";
 
 interface TerminalLocation {
   rexSession: string;
@@ -37,6 +38,7 @@ export interface Task {
   model: string;
   thinking: Thinking;
   text: string;
+  execution?: Execution;
   persistent?: boolean;
   sharedRecord?: boolean;
   sendTo?: string[];
@@ -99,6 +101,7 @@ export function parseTask(value: unknown): Task {
       /^[^/\x00]+\/[^\x00]+$/.test(value.model) &&
       thinkingLevels.some((level) => value.thinking === level) &&
       typeof value.text === "string" &&
+      (value.execution === undefined || isExecution(value.execution)) &&
       [value.persistent, value.sharedRecord].every(
         (v) => v === undefined || typeof v === "boolean",
       ) &&
@@ -112,13 +115,24 @@ export function parseTask(value: unknown): Task {
   return value as unknown as Task;
 }
 
-export function piArgs(
+export function piCommand(
+  command: string[],
+  env: NodeJS.ProcessEnv,
+  profile: string,
   directory: string,
   task: Task,
   session = join(directory, "session.jsonl"),
 ): string[] {
   const slash = task.model.indexOf("/");
-  return [
+  const argv = [
+    executable("env", env),
+    `PI_REXLINGS_RUN_DIR=${directory}`,
+    `PI_CODING_AGENT_DIR=${profile}`,
+    "PI_PACKAGE_DIR=",
+    "PI_PROGRAM_STATUS=1",
+    `PATH=${env.PATH ?? ""}`,
+    executable(command[0]!, env),
+    ...command.slice(1),
     "--extension",
     fileURLToPath(new URL("child.ts", import.meta.url)),
     "--provider",
@@ -133,6 +147,18 @@ export function piArgs(
     session,
     ...(task.text ? ["--", `@${join(directory, "task.md")}`] : []),
   ];
+  return executionCommand(
+    task.execution,
+    {
+      env,
+      profile,
+      directory,
+      cwd: task.cwd,
+      session,
+      rexSession: task.rexSession,
+    },
+    argv,
+  );
 }
 
 const frameEnd = "\n.\n";
@@ -233,6 +259,25 @@ async function receiveTask(
   }
 }
 
+export async function runAttached(
+  program: string,
+  args: string[],
+  env: NodeJS.ProcessEnv,
+): Promise<number> {
+  const child = spawn(program, args, { env, stdio: "inherit" });
+  const hangup = () => child.kill("SIGHUP");
+  const terminate = () => child.kill("SIGTERM");
+  process.on("SIGHUP", hangup).on("SIGTERM", terminate);
+  try {
+    return await new Promise<number>((resolve, reject) => {
+      child.once("error", reject);
+      child.once("exit", (code) => resolve(code ?? 1));
+    });
+  } finally {
+    process.off("SIGHUP", hangup).off("SIGTERM", terminate);
+  }
+}
+
 async function launch(
   id: string,
   root: string,
@@ -252,8 +297,14 @@ async function launch(
       throw new Error("Task does not match this Rex session");
 
     const profile = agentDirectory();
-    const command = readConfig(profile).piCommand;
-    const program = executable(command[0]!);
+    const argv = piCommand(
+      readConfig(profile).piCommand,
+      process.env,
+      profile,
+      directory,
+      task,
+    );
+    const program = argv[0]!;
     process.chdir(task.cwd);
     atomicJson(join(directory, "task.json"), task);
     writeFileSync(join(directory, "task.md"), task.text, {
@@ -261,29 +312,10 @@ async function launch(
       flag: "wx",
     });
 
-    const args = [...command.slice(1), ...piArgs(directory, task)];
-    const env = {
-      ...process.env,
-      PI_REXLINGS_RUN_DIR: directory,
-      PI_CODING_AGENT_DIR: profile,
-      PI_PACKAGE_DIR: "",
-      PI_PROGRAM_STATUS: "1",
-    };
-    if (process.execve) process.execve(program, [program, ...args], env);
+    if (process.execve) process.execve(program, argv, process.env);
 
     // Bun lacks execve. Share Rex's terminal and process group.
-    const child = spawn(program, args, { env, stdio: "inherit" });
-    const hangup = () => child.kill("SIGHUP");
-    const terminate = () => child.kill("SIGTERM");
-    process.on("SIGHUP", hangup).on("SIGTERM", terminate);
-    try {
-      process.exitCode = await new Promise<number>((resolve, reject) => {
-        child.once("error", reject);
-        child.once("exit", (code) => resolve(code ?? 1));
-      });
-    } finally {
-      process.off("SIGHUP", hangup).off("SIGTERM", terminate);
-    }
+    process.exitCode = await runAttached(program, argv.slice(1), process.env);
   } catch (error) {
     const text = error instanceof Error ? error.message : String(error);
     atomicJson(join(directory, "result.json"), childResult(id, "failed", text));

@@ -20,6 +20,7 @@ import { promisify } from "node:util";
 import { executable, object, parseConfig } from "../../src/config.ts";
 import { Host, type HostOptions, type Notification } from "../../src/host.ts";
 import type { Run, ChildResult } from "../../src/artifacts.ts";
+import { claimSession } from "../../src/ownership.ts";
 import { Rex } from "../../src/rex.ts";
 import { runtimeBundle, runtimeCommand } from "../../src/runtime.ts";
 
@@ -378,6 +379,124 @@ async function fixture(t: TestContext, parentArgv = keeper, remote = false) {
   };
 }
 
+for (const execution of [
+  { backend: "bubblewrap" },
+  { backend: "microvm", cpus: 2, memoryMiB: 1024 },
+  {
+    backend: "systemd",
+    cpuPercent: 75,
+    memoryMiB: 1024,
+    swapMiB: 0,
+    tasks: 128,
+  },
+] as const) {
+  test(
+    "execution: " + execution.backend,
+    {
+      skip: !process.env.PI_REXLINGS_TEST_BACKENDS,
+      timeout: 35_000,
+    },
+    async (t) => {
+      const f = await fixture(t);
+      if (execution.backend === "systemd") {
+        symlinkSync(
+          join(process.env.XDG_RUNTIME_DIR!, "systemd"),
+          join(f.env.XDG_RUNTIME_DIR!, "systemd"),
+        );
+      }
+      const extensions = join(f.env.PI_CODING_AGENT_DIR!, "extensions");
+      writeFileSync(
+        join(extensions, "probe.ts"),
+        `import fs from "node:fs";
+      import os from "node:os";
+      export default function(pi) {
+        pi.on("session_start", (_event, ctx) => {
+          const dir = process.env.PI_REXLINGS_RUN_DIR;
+          const read = path => fs.readFileSync(path, "utf8").trim();
+          const {backend} = JSON.parse(read(dir + "/task.json")).execution;
+          let result;
+          if (backend === "systemd") {
+            const group = read("/proc/self/cgroup").split("0::")[1];
+            const files = ["cpu.max", "memory.max", "memory.swap.max",
+              "pids.max"];
+            result = files.map(f => read("/sys/fs/cgroup" + group + "/" + f));
+          } else if (backend === "bubblewrap") {
+            try { fs.writeFileSync("probe", ""); }
+            catch (e) { result = e.code; }
+          } else {
+            result = [read("/proc/sys/kernel/random/boot_id"),
+              os.cpus().length, os.totalmem()];
+          }
+          fs.writeFileSync(dir + "/probe.json", JSON.stringify({
+            cwd: process.cwd(), result, id: ctx.sessionManager.getSessionId(),
+          }));
+        });
+      }`,
+      );
+      const host = await f.host();
+      const run = await host.launch({
+        ...model,
+        cwd: f.cwd,
+        execution,
+        persistent: true,
+      });
+      const dir = join(host.root, run.id);
+      try {
+        await until(
+          () => existsSync(join(dir, "ready.json")) || f.results[0],
+          "child ready",
+        );
+        assert.equal(f.results.length, 0);
+        await host.permissions(run.id, ["parent"]);
+        await until(() => existsSync(join(dir, "cursor.json")), "guest inbox");
+        assert.deepEqual(run.execution, execution);
+        const { cwd, result, id } = JSON.parse(
+          readFileSync(join(dir, "probe.json"), "utf8"),
+        );
+        assert.equal(cwd, f.cwd);
+        const claim = () => claimSession(f.env.PI_CODING_AGENT_DIR!, id);
+        assert.throws(claim, /already in use/);
+        switch (execution.backend) {
+          case "bubblewrap":
+            assert.equal(result, "EROFS");
+            break;
+          case "microvm":
+            assert.notEqual(
+              result[0],
+              readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim(),
+            );
+            assert.equal(result[1], 2);
+            assert.ok(result[2] > 512 * 2 ** 20 && result[2] <= 1024 * 2 ** 20);
+            break;
+          case "systemd":
+            assert.deepEqual(result, [
+              "75000 100000",
+              "1073741824",
+              "0",
+              "128",
+            ]);
+        }
+        assert.equal((await host.cancel(run.id)).confirmed, true);
+        await until(() => {
+          try {
+            claim()();
+            return true;
+          } catch {
+            return false;
+          }
+        }, "released Pi session");
+      } catch (error) {
+        t.diagnostic(
+          await f
+            .rex("capture", "-s", f.session, "-b", run.terminal!, "--trim")
+            .catch(String),
+        );
+        throw error;
+      }
+    },
+  );
+}
+
 test(
   "Pi delegates in a background Rex tab and receives one follow-up",
   { timeout: 30_000 },
@@ -712,6 +831,9 @@ test(
     const run = await host.launch({
       ...model,
       task: "PUBLISH_FILES",
+      ...(process.env.PI_REXLINGS_TEST_BACKENDS && {
+        execution: { backend: "bubblewrap" as const },
+      }),
       persistent: true,
       host: "fixture",
       session: remote.session,

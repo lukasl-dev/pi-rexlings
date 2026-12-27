@@ -23,16 +23,16 @@ import { Channel, remotePath } from "./channel.ts";
 import {
   absolutePath,
   agentDirectory,
-  executable,
   object,
   terminalName,
   type Config,
 } from "./config.ts";
+import type { Execution } from "./execution.ts";
 import {
   decodeFrame,
   encodeFrame,
   parseTask,
-  piArgs,
+  piCommand,
   readyLine,
   type Task,
 } from "./launch.ts";
@@ -57,6 +57,7 @@ import { prepareSession, type PiSession } from "./sessions.ts";
 export type Notification = Exclude<Envelope, { kind: "note" }>;
 
 export interface Launch {
+  execution?: Execution;
   piSession?: PiSession;
   persistent?: boolean;
   sharedRecord?: boolean;
@@ -265,6 +266,7 @@ export class Host {
         cwd,
         model: input.model,
         thinking: input.thinking,
+        ...(input.execution !== undefined && { execution: input.execution }),
         persistent: input.persistent ?? false,
         sharedRecord: input.sharedRecord ?? false,
         sendTo,
@@ -506,22 +508,17 @@ export class Host {
     )
       throw new Error("Pi session is already live");
 
-    const env = this.#options.env ?? process.env;
-    const command = this.#options.config.piCommand;
     return {
       kind: "local" as const,
       sessionFile,
-      argv: [
-        executable("env", env),
-        `PI_REXLINGS_RUN_DIR=${directory}`,
-        `PI_CODING_AGENT_DIR=${this.#directory}`,
-        "PI_PACKAGE_DIR=",
-        "PI_PROGRAM_STATUS=1",
-        `PATH=${env.PATH ?? ""}`,
-        executable(command[0]!, env),
-        ...command.slice(1),
-        ...piArgs(directory, task, sessionFile),
-      ],
+      argv: piCommand(
+        this.#options.config.piCommand,
+        this.#options.env ?? process.env,
+        this.#directory,
+        directory,
+        task,
+        sessionFile,
+      ),
     };
   }
 
@@ -970,7 +967,7 @@ export class Host {
       return missing
         ? {
             ...fallback,
-            text: "Rex session removed. Reports remain on the destination host.",
+            text: "Rex session removed. Reports remain on the remote host.",
           }
         : fallback;
     const result = parseResult(payload, run.id);

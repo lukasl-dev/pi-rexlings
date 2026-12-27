@@ -9,6 +9,7 @@ import {
   childResult,
   isStringArray,
   optionalJson,
+  rexId,
   uuid,
   type ChildResult,
   type Outcome,
@@ -33,6 +34,11 @@ type ChildState =
   | { kind: "idle" }
   | { kind: "working"; last: AssistantMessage | undefined }
   | { kind: "reported" };
+
+interface SessionHandle {
+  timer: NodeJS.Timeout;
+  release?: () => void;
+}
 
 export function completion(
   message: AssistantMessage | undefined,
@@ -62,8 +68,15 @@ export default function child(pi: ExtensionAPI): void {
   if (!isAbsolute(directory) || !uuid.test(id))
     throw new Error("Child bridge requires its run directory");
 
-  const { rexSession, terminal } = terminalLocation();
   const task = parseTask(optionalJson(join(directory, "task.json")));
+  const microvm = task.execution?.backend === "microvm";
+  // Host Unix sockets are not usable from a guest kernel. The parent
+  // checks this address against the session and block returned by Rex.
+  const { rexSession, terminal } = microvm
+    ? { rexSession: task.rexSession, terminal: process.env.REX_BLOCK }
+    : terminalLocation();
+  if (!rexId(terminal, "block")) throw new Error("Missing Rex terminal");
+
   const post = outbox(directory);
   const report = join(directory, "result.json");
   const cursor = join(directory, "cursor.json");
@@ -73,8 +86,7 @@ export default function child(pi: ExtensionAPI): void {
   const savedPolicy = optionalJson(policy);
   let sendTo = isStringArray(savedPolicy) ? savedPolicy : (task.sendTo ?? []);
   let received = counter(cursor);
-  let release: (() => void) | undefined;
-  let timer: NodeJS.Timeout | undefined;
+  let active: SessionHandle | undefined;
   let state: ChildState = existsSync(report)
     ? { kind: "reported" }
     : { kind: "idle" };
@@ -121,11 +133,16 @@ export default function child(pi: ExtensionAPI): void {
   pi.on("session_start", (_event, ctx) => {
     if (ctx.mode !== "tui")
       throw new Error("Delegated Pi must be interactive, not print/RPC mode");
+
+    let release: (() => void) | undefined;
     try {
-      release = claimSession(
-        agentDirectory(),
-        ctx.sessionManager.getSessionId(),
-      );
+      const session = ctx.sessionManager.getSessionId();
+      if (microvm) {
+        if (session !== process.env.PI_REXLINGS_VM_SESSION)
+          throw new Error("Pi session differs from locked microVM session");
+      } else {
+        release = claimSession(agentDirectory(), session);
+      }
     } catch (error) {
       atomicJson(report, childResult(id, "failed", String(error)));
       ctx.shutdown();
@@ -138,7 +155,7 @@ export default function child(pi: ExtensionAPI): void {
       terminal,
       directory,
     });
-    timer = setInterval(() => {
+    const timer = setInterval(() => {
       try {
         receive();
       } catch (error) {
@@ -146,6 +163,7 @@ export default function child(pi: ExtensionAPI): void {
         ctx.ui.notify(`Rexlings inbox: ${error}`, "error");
       }
     }, 300).unref();
+    active = { timer, ...(release && { release }) };
   });
 
   pi.on("agent_start", () => {
@@ -168,9 +186,11 @@ export default function child(pi: ExtensionAPI): void {
   });
 
   pi.on("session_shutdown", (event, ctx) => {
-    clearInterval(timer);
-    if (!release) return;
-    release();
+    if (!active) return;
+    clearInterval(active.timer);
+    active.release?.();
+    active = undefined;
+
     if (
       event.reason !== "quit" ||
       (state.kind === "reported" && !task.persistent)

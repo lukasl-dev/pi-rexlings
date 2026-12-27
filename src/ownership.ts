@@ -6,7 +6,7 @@ export function sessionKey(id: string): string {
   return createHash("sha256").update(id).digest("hex").slice(0, 24);
 }
 
-// Keep the lock in the process writing the Pi session, not its parent.
+// Keep the lock on the host for the lifetime of the Pi session writer.
 // A kernel-backed lock also releases on forced Rex block closure.
 export function claimSession(profile: string, id: string): () => void {
   const root = join(profile, "rexlings", "locks");
