@@ -2,14 +2,9 @@ import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { privateDirectory, uuid } from "./artifacts.ts";
 import { object } from "./config.ts";
+import { isNote, noteLimit, type Note } from "./mail.ts";
 
-const textLimit = 2048;
-
-export interface Note {
-  id: string;
-  author: string;
-  text: string;
-}
+export type { Note };
 
 export class SharedRecord {
   readonly #root: string;
@@ -20,8 +15,8 @@ export class SharedRecord {
 
   append(id: string, author: string, text: string): void {
     if (!uuid.test(id)) throw new Error("Invalid note event ID");
-    if (text.length > textLimit)
-      throw new RangeError(`Note exceeds ${textLimit} characters`);
+    if (text.length > noteLimit)
+      throw new RangeError(`Note exceeds ${noteLimit} characters`);
 
     // JSON preserves embedded NULs even on Node 22's SQLite binding.
     this.#withDatabase((db) => {
@@ -39,17 +34,10 @@ export class SharedRecord {
         .all();
 
       return rows.reverse().map(({ id, body }) => {
-        const note: unknown = JSON.parse(String(body));
-        if (
-          typeof id !== "string" ||
-          !uuid.test(id) ||
-          !object(note) ||
-          typeof note.author !== "string" ||
-          typeof note.text !== "string" ||
-          note.text.length > textLimit
-        )
-          throw new Error("Invalid stored note");
-        return { id, author: note.author, text: note.text };
+        const parsed: unknown = JSON.parse(String(body));
+        const note = object(parsed) ? { ...parsed, id } : undefined;
+        if (!isNote(note)) throw new Error("Invalid stored note");
+        return { id: note.id, author: note.author, text: note.text };
       });
     });
   }

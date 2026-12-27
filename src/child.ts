@@ -1,20 +1,38 @@
-import type { AssistantMessage } from "@earendil-works/pi-ai";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { Type } from "typebox";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { basename, isAbsolute, join } from "node:path";
+import type { AssistantMessage } from "@earendil-works/pi-ai";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
 import {
   atomicJson,
+  childResult,
+  isStringArray,
   optionalJson,
   uuid,
   type ChildResult,
+  type Outcome,
 } from "./artifacts.ts";
-import { claimSession } from "./ownership.ts";
 import { agentDirectory } from "./config.ts";
-import { snapshot } from "./outputs.ts";
-import { counter, outbox, modes, type Command } from "./mail.ts";
 import { parseTask, terminalLocation } from "./launch.ts";
+import {
+  agentMessage,
+  counter,
+  messageLimit,
+  modes,
+  noteLimit,
+  outbox,
+  parseCommand,
+} from "./mail.ts";
+import { snapshot } from "./outputs.ts";
+import { claimSession } from "./ownership.ts";
+
+const reportLimit = 160_000;
+
+type ChildState =
+  | { kind: "idle" }
+  | { kind: "working"; last: AssistantMessage | undefined }
+  | { kind: "reported" };
 
 export function completion(
   message: AssistantMessage | undefined,
@@ -24,12 +42,11 @@ export function completion(
       outcome: "failed",
       text: "Pi settled without an assistant response",
     };
-  if (message.stopReason === "error" || message.stopReason === "aborted") {
+  if (message.stopReason === "error" || message.stopReason === "aborted")
     return {
       outcome: "failed",
       text: message.errorMessage || `Pi stopped: ${message.stopReason}`,
     };
-  }
   return {
     outcome: "completed",
     text: message.content
@@ -44,52 +61,47 @@ export default function child(pi: ExtensionAPI): void {
   const id = basename(directory);
   if (!isAbsolute(directory) || !uuid.test(id))
     throw new Error("Child bridge requires its run directory");
+
   const { rexSession, terminal } = terminalLocation();
-  const report = join(directory, "result.json");
   const task = parseTask(optionalJson(join(directory, "task.json")));
   const post = outbox(directory);
+  const report = join(directory, "result.json");
   const cursor = join(directory, "cursor.json");
   const policy = join(directory, "send-to.json");
   const record = join(directory, "record.json");
+
+  const savedPolicy = optionalJson(policy);
+  let sendTo = isStringArray(savedPolicy) ? savedPolicy : (task.sendTo ?? []);
   let received = counter(cursor);
-  let sendTo =
-    (optionalJson(policy) as string[] | undefined) ?? task.sendTo ?? [];
   let release: (() => void) | undefined;
   let timer: NodeJS.Timeout | undefined;
-  let last: AssistantMessage | undefined;
-  let phase: "idle" | "working" | "reported" = existsSync(report)
-    ? "reported"
-    : "idle";
+  let state: ChildState = existsSync(report)
+    ? { kind: "reported" }
+    : { kind: "idle" };
   const outputs: string[] = [];
 
   function publish(
-    outcome: ChildResult["outcome"],
+    outcome: Outcome,
     text: string,
     session: string | undefined,
   ): void {
-    if (phase !== "working") return;
-    const result: ChildResult = {
-      version: 1,
-      id,
-      outcome,
-      session: session ?? null,
-      text:
-        text.length > 160000
-          ? text.slice(0, 160000) + "\n[Truncated; see Pi session]"
-          : text,
-      ...(outputs.length && { outputs: [...outputs] }),
-    };
+    if (state.kind !== "working") return;
+    const body =
+      text.length > reportLimit
+        ? text.slice(0, reportLimit) + "\n[Truncated; see Pi session]"
+        : text;
+    const result = childResult(id, outcome, body, session ?? null, outputs);
     if (task.persistent) post({ kind: "report", result });
     else atomicJson(report, result);
     outputs.length = 0;
-    phase = "reported";
+    state = { kind: "reported" };
   }
 
-  function receive() {
+  function receive(): void {
     for (;;) {
-      const path = join(directory, `in-${received + 1}.json`);
-      if (!existsSync(path)) return;
-      const command = optionalJson(path) as Command;
+      const raw = optionalJson(join(directory, `in-${received + 1}.json`));
+      if (raw === undefined) return;
+      const command = parseCommand(raw);
       switch (command.kind) {
         case "permissions":
           sendTo = command.sendTo;
@@ -99,21 +111,8 @@ export default function child(pi: ExtensionAPI): void {
           atomicJson(record, command.notes);
           break;
         case "message":
-          pi.sendMessage(
-            {
-              customType: "rexlings_message",
-              display: true,
-              content: `Agent message from ${command.from}:\n${command.text}`,
-              details: { id: command.id },
-            },
-            {
-              deliverAs: command.mode,
-              triggerTurn: command.mode !== "nextTurn",
-            },
-          );
+          pi.sendMessage(...agentMessage(command));
           break;
-        default:
-          throw new Error("Invalid Rexlings command");
       }
       atomicJson(cursor, ++received);
     }
@@ -128,16 +127,11 @@ export default function child(pi: ExtensionAPI): void {
         ctx.sessionManager.getSessionId(),
       );
     } catch (error) {
-      atomicJson(report, {
-        version: 1,
-        id,
-        outcome: "failed",
-        session: null,
-        text: String(error),
-      } satisfies ChildResult);
+      atomicJson(report, childResult(id, "failed", String(error)));
       ctx.shutdown();
       return;
     }
+
     atomicJson(join(directory, "ready.json"), {
       id,
       rexSession,
@@ -153,42 +147,52 @@ export default function child(pi: ExtensionAPI): void {
       }
     }, 300).unref();
   });
+
   pi.on("agent_start", () => {
-    if (task.persistent || phase !== "reported") phase = "working";
-    last = undefined;
+    if (task.persistent || state.kind !== "reported")
+      state = { kind: "working", last: undefined };
   });
   pi.on("message_end", (event) => {
-    if (event.message.role === "assistant") last = event.message;
+    if (state.kind === "working" && event.message.role === "assistant")
+      state.last = event.message;
   });
   pi.on("agent_settled", (event, ctx) => {
-    if (phase !== "working") return;
-    if (event.aborted || last?.stopReason === "aborted") {
-      phase = "idle";
+    if (state.kind !== "working") return;
+    if (event.aborted || state.last?.stopReason === "aborted") {
+      state = { kind: "idle" };
       return;
     }
-    const result = completion(last);
+    const result = completion(state.last);
     publish(result.outcome, result.text, ctx.sessionManager.getSessionFile());
     if (!task.persistent) ctx.shutdown();
   });
+
   pi.on("session_shutdown", (event, ctx) => {
     clearInterval(timer);
     if (!release) return;
     release();
-    if (event.reason !== "quit" || (phase === "reported" && !task.persistent))
+    if (
+      event.reason !== "quit" ||
+      (state.kind === "reported" && !task.persistent)
+    )
       return;
-    atomicJson(report, {
-      version: 1,
-      id,
-      session: ctx.sessionManager.getSessionFile() ?? null,
-      outcome: task.persistent && phase !== "working" ? "completed" : "failed",
-      text: task.persistent
-        ? "Persistent agent closed"
-        : "Child Pi exited before publishing a settled result",
-    } satisfies ChildResult);
+    atomicJson(
+      report,
+      childResult(
+        id,
+        task.persistent && state.kind !== "working" ? "completed" : "failed",
+        task.persistent
+          ? "Persistent agent closed"
+          : "Child Pi exited before publishing a settled result",
+        ctx.sessionManager.getSessionFile() ?? null,
+      ),
+    );
   });
-  pi.on("session_before_switch", () => ({ cancel: true }));
-  pi.on("session_before_fork", () => ({ cancel: true }));
-  pi.on("session_before_tree", () => ({ cancel: true }));
+
+  const block = () => ({ cancel: true });
+  pi.on("session_before_switch", block);
+  pi.on("session_before_fork", block);
+  pi.on("session_before_tree", block);
 
   pi.registerTool({
     name: "rex_publish",
@@ -207,13 +211,16 @@ export default function child(pi: ExtensionAPI): void {
       return reply({ batch, names });
     },
   });
+
   pi.registerTool({
     name: "rex_message",
     label: "Message agent",
     description: "Queue a message. Omit both fields to list allowed targets.",
     parameters: Type.Object({
       to: Type.Optional(Type.String()),
-      message: Type.Optional(Type.String({ minLength: 1, maxLength: 16000 })),
+      message: Type.Optional(
+        Type.String({ minLength: 1, maxLength: messageLimit }),
+      ),
       mode: Type.Optional(Type.Union(modes.map((m) => Type.Literal(m)))),
     }),
     async execute(_id, { to, message, mode }) {
@@ -224,13 +231,16 @@ export default function child(pi: ExtensionAPI): void {
       return reply({ queued: true });
     },
   });
+
   if (task.sharedRecord)
     pi.registerTool({
       name: "rex_record",
       label: "Shared record",
       description: "Read recent shared notes or queue one append.",
       parameters: Type.Object({
-        append: Type.Optional(Type.String({ minLength: 1, maxLength: 2048 })),
+        append: Type.Optional(
+          Type.String({ minLength: 1, maxLength: noteLimit }),
+        ),
       }),
       async execute(_id, { append }) {
         if (append === undefined) return reply(optionalJson(record) ?? []);
@@ -239,12 +249,13 @@ export default function child(pi: ExtensionAPI): void {
         return reply({ queued: true });
       },
     });
+
   pi.registerTool({
     name: "caller_ping",
     label: "Ask parent",
     description: "Report a blocker to your parent and end this task.",
     parameters: Type.Object({
-      message: Type.String({ minLength: 1, maxLength: 16_000 }),
+      message: Type.String({ minLength: 1, maxLength: messageLimit }),
     }),
     async execute(_id, args, _signal, _update, ctx) {
       publish("help", args.message, ctx.sessionManager.getSessionFile());

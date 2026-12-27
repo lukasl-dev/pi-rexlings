@@ -83,7 +83,7 @@ export function prepareSession(
   if (request.mode === "resume") return parentSession;
 
   const id = request.entryId ?? session.getLeafId();
-  const selected = id && session.getEntry(id);
+  const selected = id ? session.getEntry(id) : undefined;
   if (!selected) throw new Error("Pi session entry not found: " + id);
 
   let leaf: string | null = selected.id;
@@ -130,6 +130,5 @@ function completePrefix(session: SessionManager, leaf: string): string | null {
       break;
     }
   }
-
   return leaf;
 }

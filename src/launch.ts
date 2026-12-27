@@ -6,12 +6,13 @@ import { fileURLToPath } from "node:url";
 import {
   artifactLimit,
   atomicJson,
+  childResult,
+  isStringArray,
   optionalJson,
   privateDirectory,
-  thinkingLevels,
   rexId,
+  thinkingLevels,
   uuid,
-  type ChildResult,
   type Thinking,
 } from "./artifacts.ts";
 import {
@@ -26,6 +27,19 @@ import {
 interface TerminalLocation {
   rexSession: string;
   terminal: string;
+}
+
+export interface Task {
+  version: 1;
+  name: string;
+  rexSession: string;
+  cwd: string;
+  model: string;
+  thinking: Thinking;
+  text: string;
+  persistent?: boolean;
+  sharedRecord?: boolean;
+  sendTo?: string[];
 }
 
 // Also runs in the remote bootstrap, before the bundle is installed.
@@ -73,38 +87,25 @@ export function terminalLocation(): TerminalLocation {
   return inspectTerminal(execFileSync, process.env, uuid);
 }
 
-export interface Task {
-  version: 1;
-  name: string;
-  rexSession: string;
-  cwd: string;
-  model: string;
-  thinking: Thinking;
-  text: string;
-  persistent?: boolean;
-  sharedRecord?: boolean;
-  sendTo?: string[];
-}
-
 export function parseTask(value: unknown): Task {
   if (
-    !object(value) ||
-    value.version !== 1 ||
-    typeof value.name !== "string" ||
-    !rexId(value.rexSession, "session") ||
-    !absolutePath(value.cwd) ||
-    typeof value.model !== "string" ||
-    !/^[^/\x00]+\/[^\x00]+$/.test(value.model) ||
-    !thinkingLevels.some((level) => value.thinking === level) ||
-    typeof value.text !== "string" ||
-    (value.persistent !== undefined && typeof value.persistent !== "boolean") ||
-    (value.sharedRecord !== undefined &&
-      typeof value.sharedRecord !== "boolean") ||
-    (value.sendTo !== undefined &&
-      (!Array.isArray(value.sendTo) ||
-        !value.sendTo.every((name) => typeof name === "string"))) ||
-    (!value.text.trim() && !value.persistent) ||
-    value.text.length > 101_000
+    !(
+      object(value) &&
+      value.version === 1 &&
+      typeof value.name === "string" &&
+      rexId(value.rexSession, "session") &&
+      absolutePath(value.cwd) &&
+      typeof value.model === "string" &&
+      /^[^/\x00]+\/[^\x00]+$/.test(value.model) &&
+      thinkingLevels.some((level) => value.thinking === level) &&
+      typeof value.text === "string" &&
+      [value.persistent, value.sharedRecord].every(
+        (v) => v === undefined || typeof v === "boolean",
+      ) &&
+      (value.sendTo === undefined || isStringArray(value.sendTo)) &&
+      (Boolean(value.text.trim()) || Boolean(value.persistent)) &&
+      value.text.length <= 101_000
+    )
   )
     throw new Error("Invalid Rexlings task");
   validateName(value.name);
@@ -243,11 +244,13 @@ async function launch(
   privateDirectory(root);
   const directory = join(root, id);
   mkdirSync(directory, { mode: 0o700 });
+
   try {
     atomicJson(join(directory, "head.json"), 0);
     const task = await receiveTask(id, directory, rexSession, terminal);
     if (task.rexSession !== rexSession)
       throw new Error("Task does not match this Rex session");
+
     const profile = agentDirectory();
     const command = readConfig(profile).piCommand;
     const program = executable(command[0]!);
@@ -257,6 +260,7 @@ async function launch(
       mode: 0o600,
       flag: "wx",
     });
+
     const args = [...command.slice(1), ...piArgs(directory, task)];
     const env = {
       ...process.env,
@@ -266,6 +270,7 @@ async function launch(
       PI_PROGRAM_STATUS: "1",
     };
     if (process.execve) process.execve(program, [program, ...args], env);
+
     // Bun lacks execve. Share Rex's terminal and process group.
     const child = spawn(program, args, { env, stdio: "inherit" });
     const hangup = () => child.kill("SIGHUP");
@@ -281,13 +286,7 @@ async function launch(
     }
   } catch (error) {
     const text = error instanceof Error ? error.message : String(error);
-    atomicJson(join(directory, "result.json"), {
-      version: 1,
-      id,
-      outcome: "failed",
-      text,
-      session: null,
-    } satisfies ChildResult);
+    atomicJson(join(directory, "result.json"), childResult(id, "failed", text));
     throw error;
   }
 }
@@ -299,18 +298,19 @@ export async function main(
   const [verb, id, arg, ...extra] = args;
   const root = join(agentDirectory(), "rexlings", "incoming");
   try {
-    if (id && uuid.test(id) && !extra.length) {
-      if (verb === "launch" && rexId(arg, "session") && location)
-        await launch(id, root, arg, location);
-      else if (verb === "read" && (arg === "ready" || arg === "result"))
-        process.stdout.write(
-          encodeFrame(optionalJson(join(root, id, `${arg}.json`)) ?? null),
-        );
-      else
-        throw new Error(
-          "Expected launch RUN_ID SESSION_ID or read RUN_ID ready|result",
-        );
-    } else throw new Error("Invalid Rexlings launcher arguments");
+    if (!id || !uuid.test(id) || extra.length)
+      throw new Error("Invalid Rexlings launcher arguments");
+
+    if (verb === "launch" && rexId(arg, "session") && location)
+      await launch(id, root, arg, location);
+    else if (verb === "read" && (arg === "ready" || arg === "result"))
+      process.stdout.write(
+        encodeFrame(optionalJson(join(root, id, `${arg}.json`)) ?? null),
+      );
+    else
+      throw new Error(
+        "Expected launch RUN_ID SESSION_ID or read RUN_ID ready|result",
+      );
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
     process.exitCode = 1;

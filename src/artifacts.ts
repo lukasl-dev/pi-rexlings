@@ -11,9 +11,10 @@ import { object } from "./config.ts";
 
 const outcomes = ["completed", "failed", "cancelled", "help"] as const;
 
-type Outcome = (typeof outcomes)[number];
+export type Outcome = (typeof outcomes)[number];
 
 export const reportType = "rexlings_result";
+export const messageType = "rexlings_message";
 export const previewLimit = 12_000;
 export const artifactLimit = 1024 * 1024;
 
@@ -38,16 +39,58 @@ export interface ChildResult {
   outputs?: string[];
 }
 
-const phases = [
-  "starting",
-  "running",
-  "interrupted",
-  "uncertain",
-  "finished",
-] as const;
+const livePhases = ["starting", "running", "interrupted", "uncertain"] as const;
+
+export type LivePhase = (typeof livePhases)[number];
 
 export const uuid =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+interface Agent {
+  version: 1;
+  id: string;
+  owner: string;
+  name: string;
+  taskName: string;
+  cwd: string;
+  model: string;
+  thinking: Thinking;
+  created: number;
+
+  instance: string;
+  rexSession: string;
+  remoteHost?: string;
+  remoteHostId?: string;
+  runtime?: string;
+  remoteDirectory?: string;
+
+  persistent?: boolean;
+  sharedRecord?: boolean;
+  sendTo?: string[];
+  sessionFile?: string;
+  received?: number;
+  sent?: number;
+  recordHead?: string;
+
+  window: string | null;
+  terminal: string | null;
+  cancelled: boolean;
+  delivered: boolean;
+  status: string | null;
+  problem: string | null;
+}
+
+export type LiveRun = Agent & {
+  phase: LivePhase;
+  result: null;
+};
+
+export type FinishedRun = Agent & {
+  phase: "finished";
+  result: ChildResult;
+};
+
+export type Run = LiveRun | FinishedRun;
 
 export function rexId(
   value: unknown,
@@ -60,48 +103,30 @@ export function rexId(
   );
 }
 
-interface Agent {
-  version: 1;
-  id: string;
-  owner: string;
-  name: string;
-  taskName: string;
-  cwd: string;
-  model: string;
-  thinking: Thinking;
-  created: number;
-  instance: string;
-  rexSession: string;
-  remoteHost?: string;
-  remoteHostId?: string;
-  runtime?: string;
-  persistent?: boolean;
-  sharedRecord?: boolean;
-  sendTo?: string[];
-  sessionFile?: string;
-  remoteDirectory?: string;
-  received?: number;
-  sent?: number;
-  recordHead?: string;
-  window: string | null;
-  terminal: string | null;
-  cancelled: boolean;
-  delivered: boolean;
-  status: string | null;
-  problem: string | null;
+export function isCount(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
-export type LiveRun = Agent & {
-  phase: Exclude<(typeof phases)[number], "finished">;
-  result: null;
-};
+export function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((v) => typeof v === "string");
+}
 
-export type FinishedRun = Agent & {
-  phase: "finished";
-  result: ChildResult;
-};
-
-export type Run = LiveRun | FinishedRun;
+export function childResult(
+  id: string,
+  outcome: Outcome,
+  text: string,
+  session: string | null = null,
+  outputs?: readonly string[],
+): ChildResult {
+  return {
+    version: 1,
+    id,
+    outcome,
+    text,
+    session,
+    ...(outputs?.length && { outputs: [...outputs] }),
+  };
+}
 
 export function privateDirectory(path: string): void {
   mkdirSync(path, { recursive: true, mode: 0o700 });
@@ -109,11 +134,10 @@ export function privateDirectory(path: string): void {
   if (
     (process.getuid && info.uid !== process.getuid()) ||
     (info.mode & 0o077) !== 0
-  ) {
+  )
     throw new Error(
       `Agent state directory must be owned by you and private (0700): ${path}`,
     );
-  }
 }
 
 export function atomicJson(path: string, value: unknown): void {
@@ -137,21 +161,17 @@ export function optionalJson(path: string): unknown {
 }
 
 export function parseResult(value: unknown, id: string): ChildResult {
-  if (
-    !object(value) ||
-    value.version !== 1 ||
-    value.id !== id ||
-    !outcomes.some((outcome) => outcome === value.outcome) ||
-    typeof value.text !== "string" ||
-    (value.outputs !== undefined &&
-      (!Array.isArray(value.outputs) ||
-        !value.outputs.every(
-          (id) => typeof id === "string" && uuid.test(id),
-        ))) ||
-    !(value.session === null || typeof value.session === "string")
-  ) {
-    throw new Error(`Invalid result artifact for run ${id}`);
-  }
+  const valid =
+    object(value) &&
+    value.version === 1 &&
+    value.id === id &&
+    outcomes.some((outcome) => outcome === value.outcome) &&
+    typeof value.text === "string" &&
+    (value.session === null || typeof value.session === "string") &&
+    (value.outputs === undefined ||
+      (isStringArray(value.outputs) &&
+        value.outputs.every((batch) => uuid.test(batch))));
+  if (!valid) throw new Error(`Invalid result artifact for run ${id}`);
   return value as unknown as ChildResult;
 }
 
@@ -161,73 +181,65 @@ export function parseRun(
   id: string,
   parentSession: string,
 ): Run {
-  if (
-    !object(value) ||
-    value.version !== 1 ||
-    value.owner !== owner ||
-    ![value.persistent, value.sharedRecord].every(
-      (v) => v === undefined || typeof v === "boolean",
-    ) ||
-    ![value.received, value.sent].every(
-      (v) => v === undefined || (Number.isSafeInteger(v) && Number(v) >= 0),
-    ) ||
-    ![value.remoteDirectory, value.sessionFile, value.recordHead].every(
+  const valid =
+    object(value) &&
+    value.version === 1 &&
+    value.owner === owner &&
+    value.id === id &&
+    [value.name, value.taskName, value.cwd, value.model, value.instance].every(
+      (v) => typeof v === "string",
+    ) &&
+    [value.remoteDirectory, value.sessionFile, value.recordHead].every(
       (v) => v === undefined || typeof v === "string",
-    ) ||
-    (value.sendTo !== undefined &&
-      (!Array.isArray(value.sendTo) ||
-        !value.sendTo.every((v) => typeof v === "string"))) ||
-    value.id !== id ||
-    !["name", "taskName", "cwd", "model"].every(
-      (k) => typeof value[k] === "string",
-    ) ||
-    !thinkingLevels.some((level) => level === value.thinking) ||
-    typeof value.created !== "number" ||
-    typeof value.instance !== "string" ||
-    !(value.rexSession === undefined || rexId(value.rexSession, "session")) ||
-    !(
-      value.remoteHost === undefined ||
+    ) &&
+    [value.persistent, value.sharedRecord].every(
+      (v) => v === undefined || typeof v === "boolean",
+    ) &&
+    [value.received, value.sent].every((v) => v === undefined || isCount(v)) &&
+    (value.sendTo === undefined || isStringArray(value.sendTo)) &&
+    thinkingLevels.some((level) => level === value.thinking) &&
+    typeof value.created === "number" &&
+    (value.rexSession === undefined || rexId(value.rexSession, "session")) &&
+    (value.remoteHost === undefined ||
       (typeof value.remoteHost === "string" &&
         value.remoteHost.length > 0 &&
         !/[\x00-\x1f\x7f]/.test(value.remoteHost) &&
-        rexId(value.rexSession, "session"))
-    ) ||
-    !(
-      value.remoteHostId === undefined ||
-      (typeof value.remoteHostId === "string" && value.remoteHostId.length > 0)
-    ) ||
-    !(
-      value.runtime === undefined ||
+        rexId(value.rexSession, "session"))) &&
+    (value.remoteHostId === undefined ||
+      (typeof value.remoteHostId === "string" &&
+        value.remoteHostId.length > 0)) &&
+    (value.runtime === undefined ||
       (typeof value.runtime === "string" &&
-        /^[a-f0-9]{64}$/.test(value.runtime))
-    ) ||
-    !(value.window === null || rexId(value.window, "window")) ||
-    !(value.terminal === null || rexId(value.terminal, "block")) ||
-    typeof value.cancelled !== "boolean" ||
-    typeof value.delivered !== "boolean" ||
-    !(
-      phases.some((phase) => phase === value.phase) ||
-      value.phase === "finalizing"
-    ) ||
-    !(value.status === null || typeof value.status === "string") ||
-    !(value.problem === null || typeof value.problem === "string")
-  ) {
-    throw new Error(`Invalid run manifest: ${id}`);
-  }
+        /^[a-f0-9]{64}$/.test(value.runtime))) &&
+    (value.window === null || rexId(value.window, "window")) &&
+    (value.terminal === null || rexId(value.terminal, "block")) &&
+    typeof value.cancelled === "boolean" &&
+    typeof value.delivered === "boolean" &&
+    (value.phase === "finished" ||
+      value.phase === "finalizing" ||
+      livePhases.some((phase) => phase === value.phase)) &&
+    (value.status === null || typeof value.status === "string") &&
+    (value.problem === null || typeof value.problem === "string");
+  if (!valid) throw new Error(`Invalid run manifest: ${id}`);
+
   if (value.result !== null) parseResult(value.result, id);
-  const rexSession = value.rexSession ?? parentSession;
+
+  const rexSession = rexId(value.rexSession, "session")
+    ? value.rexSession
+    : parentSession;
   if (value.phase === "finished") {
     if (value.result === null)
       throw new Error(`Finished run has no result: ${id}`);
     return { ...value, rexSession } as unknown as FinishedRun;
   }
+
   // Legacy finalizing runs published before Rex confirmed exit.
   return {
     ...value,
     rexSession,
     phase: value.phase === "finalizing" ? "running" : value.phase,
     result: null,
-  } as unknown as Run;
+  } as unknown as LiveRun;
 }
 
 export function saveRun(root: string, run: Run): void {

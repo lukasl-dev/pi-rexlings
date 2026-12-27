@@ -8,9 +8,10 @@ export function sessionKey(id: string): string {
 
 // Keep the lock in the process writing the Pi session, not its parent.
 // A kernel-backed lock also releases on forced Rex block closure.
-export function claimSession(profile: string, id: string) {
+export function claimSession(profile: string, id: string): () => void {
   const root = join(profile, "rexlings", "locks");
   privateDirectory(root);
+
   const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
   const lock = new DatabaseSync(join(root, sessionKey(id) + ".sqlite"));
   try {

@@ -16,11 +16,13 @@ export async function snapshot(
   paths: string[],
 ): Promise<string[]> {
   if (!uuid.test(batch)) throw new Error("Invalid artefact batch");
+
   const root = join(directory, "outputs");
   await mkdir(root, { mode: 0o700, recursive: true });
   const staging = await mkdtemp(join(root, ".pending-"));
   const target = await realpath(staging);
   const names = new Set<string>();
+
   try {
     for (const path of paths) {
       const source = resolve(path);
@@ -28,9 +30,11 @@ export async function snapshot(
       if (!name || names.has(name))
         throw new Error("Expected unique file names");
       names.add(name);
+
       const canonical = await realpath(source);
       if (target.startsWith(canonical + sep))
         throw new Error("Cannot publish an ancestor of the output directory");
+
       await cp(source, join(staging, name), {
         recursive: true,
         force: false,
@@ -43,6 +47,7 @@ export async function snapshot(
         },
       });
     }
+
     await rename(staging, join(root, batch));
     return [...names];
   } catch (error) {
