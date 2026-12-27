@@ -18,7 +18,7 @@ import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { executable, object, parseConfig } from "../../src/config.ts";
-import { Host, type HostOptions } from "../../src/host.ts";
+import { Host, type HostOptions, type Notification } from "../../src/host.ts";
 import type { Run, ChildResult } from "../../src/artifacts.ts";
 import { Rex } from "../../src/rex.ts";
 import { runtimeBundle, runtimeCommand } from "../../src/runtime.ts";
@@ -84,7 +84,8 @@ async function fixture(t: TestContext, parentArgv = keeper, remote = false) {
   const shell = (v: string) => `'${v.replaceAll("'", "'\\''")}'`;
   writeFileSync(
     join(dir, "bin/pi"),
-    `#!/bin/sh\nexport WRAPPER_FIXTURE=from-wrapper\nexec ${pi.map(shell).join(" ")} "$@"\n`,
+    `#!/bin/sh\nexport WRAPPER_FIXTURE=from-wrapper\n` +
+      `exec ${pi.map(shell).join(" ")} "$@"\n`,
     { mode: 0o700 },
   );
   env.PATH = `${join(dir, "bin")}${delimiter}${env.PATH ?? ""}`;
@@ -140,22 +141,31 @@ async function fixture(t: TestContext, parentArgv = keeper, remote = false) {
         })}\n\n`,
       );
     chunk({ role: "assistant", content: "" });
-    const help = transcript.includes("HELP_CHILD");
-    if ((parent && !handoff && !followUp) || help) {
+    const calls: { name: string; args: unknown }[] = [];
+    if (parent && !handoff && !followUp)
+      calls.push({ name: "rex_subagent", args: delegation });
+    if (transcript.includes("HELP_CHILD"))
+      calls.push({
+        name: "caller_ping",
+        args: { message: "Need parent input" },
+      });
+    if (!followUp && transcript.includes("PUBLISH_FILES"))
+      calls.push({ name: "rex_publish", args: { paths: ["folder", "data"] } });
+    const peer = transcript.match(/ROUTE_TO:([a-z-]+)/)?.[1];
+    if (peer && !followUp)
+      calls.push(
+        { name: "rex_message", args: { to: peer, message: "PEER_ONLY" } },
+        { name: "rex_message", args: { to: "parent", message: "PARENT_ONLY" } },
+        { name: "rex_record", args: { append: "SHARED_NOTE" } },
+      );
+    if (calls.length) {
       chunk({
-        tool_calls: [
-          {
-            index: 0,
-            id: "delegate",
-            type: "function",
-            function: {
-              name: help ? "caller_ping" : "rex_subagent",
-              arguments: JSON.stringify(
-                help ? { message: "Need parent input" } : delegation,
-              ),
-            },
-          },
-        ],
+        tool_calls: calls.map(({ name, args }, index) => ({
+          index,
+          id: "delegate" + index,
+          type: "function",
+          function: { name, arguments: JSON.stringify(args) },
+        })),
       });
       chunk({}, "tool_calls");
     } else {
@@ -224,7 +234,8 @@ async function fixture(t: TestContext, parentArgv = keeper, remote = false) {
     `export default function(pi) {
     pi.on("agent_start",(_e,ctx)=>{
       if (process.env.PI_REXLINGS_RUN_DIR) require("node:fs").writeFileSync(
-        process.env.PI_REXLINGS_RUN_DIR + "/profile.json", JSON.stringify({marker:process.env.WRAPPER_FIXTURE,cwd:ctx.cwd}));
+        process.env.PI_REXLINGS_RUN_DIR + "/profile.json",
+        JSON.stringify({marker:process.env.WRAPPER_FIXTURE,cwd:ctx.cwd}));
     });
   }`,
   );
@@ -368,7 +379,7 @@ async function fixture(t: TestContext, parentArgv = keeper, remote = false) {
 }
 
 test(
-  "real parent Pi delegates into a background tab of its Rex session and receives one follow-up",
+  "Pi delegates in a background Rex tab and receives one follow-up",
   { timeout: 30_000 },
   async (t) => {
     const f = await fixture(t, [
@@ -435,7 +446,10 @@ test(
         "rex_subagents_list",
       ],
     );
-    assert.ok(!toolNames.some((name) => name.startsWith("rex_")));
+    assert.deepEqual(
+      toolNames.filter((name) => name.startsWith("rex_")).sort(),
+      ["rex_message", "rex_publish"],
+    );
     f.release()!();
     const view = await until(async () => {
       const text = await f.rex(
@@ -467,7 +481,7 @@ test(
 );
 
 test(
-  "session selection uses exact names or IDs, survives a rename and reload, and isolates cancellation",
+  "session selection survives rename and isolates cancellation",
   { timeout: 30_000 },
   async (t) => {
     const f = await fixture(t);
@@ -556,7 +570,172 @@ test(
 );
 
 test(
-  "remote Rex launch uses only Rex and recovers a durable report after parent reload",
+  "persistent agent reports across parent exits and changes of block",
+  { timeout: 40000 },
+  async (t) => {
+    const f = await fixture(t);
+    const events: Notification[] = [];
+    const options = {
+      ...f.options,
+      onEvent: (_run: Run, event: Notification) => {
+        events.push(event);
+      },
+    };
+    const first = new Host(options);
+    t.after(() => first.shutdown(true));
+    await first.start();
+    await assert.rejects(new Host(options).start(), /already in use/);
+    const agent = await first.launch({
+      ...model,
+      cwd: f.cwd,
+      task: "WAIT_FOR_RELEASE",
+      persistent: true,
+    });
+    const release = await until(f.release, "first Pi request");
+    await first.shutdown(false);
+    release();
+
+    const tab = JSON.parse(
+      await f.rex("new", "resume", "--shell=none", "--json", "--", ...keeper),
+    );
+    const resumed = new Host({
+      ...options,
+      rexSession: tab.session_id,
+      parent: tab.initial_windows[0].block_ids[0],
+    });
+    t.after(() => resumed.shutdown(true));
+    await resumed.start();
+    const report = await until(() => events[0], "offline report");
+    assert.equal(report.kind, "report");
+    await resumed.acknowledge(report.id);
+    assert.equal(resumed.runs.get(agent.id)?.terminal, agent.terminal);
+    await assert.rejects(
+      resumed.launch({
+        ...model,
+        cwd: f.cwd,
+        task: "busy",
+        piSession: { mode: "resume", source: agent.sessionFile! },
+      }),
+      /live/,
+    );
+    await resumed.message(agent.id, "SECOND_ASSIGNMENT");
+    await until(() => f.requests.length === 2, "follow-up");
+    assert.match(JSON.stringify(f.requests[1]!.messages), /SECOND_ASSIGNMENT/);
+    f.release()!();
+    const next = await until(() => events[1], "next report");
+    assert.notEqual(next.id, report.id);
+    assert.equal(next.kind, "report");
+    assert.equal((await resumed.cancel(agent.id)).confirmed, true);
+    await assert.rejects(resumed.message(agent.id, "no"), /not available/);
+  },
+);
+
+test(
+  "directed grants, idle peers and the shared record",
+  {
+    timeout: 40_000,
+  },
+  async (t) => {
+    const f = await fixture(t);
+    const events: Notification[] = [];
+    const host = new Host({
+      ...f.options,
+      onEvent(_run, event) {
+        events.push(event);
+      },
+    });
+    t.after(() => host.shutdown(true));
+    await host.start();
+    const config = {
+      ...model,
+      cwd: f.cwd,
+      persistent: true,
+      sharedRecord: true,
+    };
+    const peer = await host.launch(config);
+    const writer = await host.launch({
+      ...config,
+      task: "ROUTE_TO:" + peer.name,
+      sendTo: [peer.id, "parent"],
+    });
+    await until(
+      () => events.some((e) => e.kind === "message"),
+      "parent message",
+    );
+    const message = events.find((e) => e.kind === "message");
+    assert.equal(message?.text, "PARENT_ONLY");
+    const peerRequest = await until(
+      () =>
+        f.requests.find((r) =>
+          JSON.stringify(r.messages).includes(
+            "Agent message from " + writer.name,
+          ),
+        ),
+      "peer delivery",
+    );
+    assert.match(JSON.stringify(peerRequest.messages), /PEER_ONLY/);
+    assert.doesNotMatch(JSON.stringify(peerRequest.messages), /PARENT_ONLY/);
+    assert.deepEqual(host.runs.get(peer.id)?.sendTo, []);
+    const record = join(host.root, peer.id, "record.json");
+    await until(() => existsSync(record), "shared note");
+    const notes = JSON.parse(readFileSync(record, "utf8"));
+    assert.equal(notes[0].author, writer.name);
+    assert.equal(notes[0].text, "SHARED_NOTE");
+    assert.deepEqual(await host.permissions(writer.id, []), []);
+    await assert.rejects(host.permissions(writer.id, [writer.name]), /self/);
+    await host.cancel(peer.id);
+    await host.cancel(writer.id);
+  },
+);
+
+test(
+  "remote persistent agent publishes a file and directory",
+  {
+    timeout: 40_000,
+  },
+  async (t) => {
+    const parent = await fixture(t);
+    const remote = await fixture(t, keeper, true);
+    await parent.rex("hosts", "add", "fixture", remote.endpoint);
+    const events: Notification[] = [];
+    const host = new Host({
+      ...parent.options,
+      onEvent(_run, event) {
+        events.push(event);
+      },
+    });
+    t.after(() => host.shutdown(true));
+    await host.start();
+    mkdirSync(join(remote.cwd, "folder"));
+    writeFileSync(join(remote.cwd, "folder", "empty"), "");
+    writeFileSync(join(remote.cwd, "data"), Buffer.from([0, 255, 42]));
+    const run = await host.launch({
+      ...model,
+      task: "PUBLISH_FILES",
+      persistent: true,
+      host: "fixture",
+      session: remote.session,
+      cwd: remote.cwd,
+    });
+    const event = await until(() => events.at(0), "remote report");
+    assert.equal(event.kind, "report");
+    const batch = event.result.outputs?.[0];
+    assert.ok(batch);
+    const path = join(host.root, run.id, "outputs", batch);
+    assert.deepEqual(
+      readFileSync(join(path, "data")),
+      Buffer.from([0, 255, 42]),
+    );
+    assert.equal(readFileSync(join(path, "folder", "empty")).length, 0);
+    await host.message(run.id, "CHECK_REMOTE_MAIL");
+    await until(() => events.at(1), "remote follow-up");
+    assert.match(JSON.stringify(remote.requests.at(-1)), /CHECK_REMOTE_MAIL/);
+    assert.equal((await host.cancel(run.id)).confirmed, true);
+  },
+);
+
+test(
+  "remote Rex report survives parent reload",
   { timeout: 45_000 },
   async (t) => {
     const parent = await fixture(t);
@@ -808,7 +987,7 @@ test(
 );
 
 test(
-  "real child retains its wrapper, cwd and profile and returns completed/help/failure outcomes",
+  "Pi retains wrapper and profile across completion, help and failure",
   { timeout: 30_000 },
   async (t) => {
     const f = await fixture(t);
@@ -858,7 +1037,7 @@ test(
 );
 
 test(
-  "child tab muting targets connected apps without making their approval a launch requirement",
+  "client approval for muting is optional",
   { timeout: 30_000 },
   async (t) => {
     const f = await fixture(t);
@@ -956,7 +1135,7 @@ exec rex "$@"
 );
 
 test(
-  "an ambiguous Rex create is not retried and the child's own ready file recovers its ID",
+  "ready file recovers an ambiguous launch without retry",
   { timeout: 30_000 },
   async (t) => {
     const f = await fixture(t);
@@ -998,7 +1177,7 @@ exec rex "$@"
 );
 
 test(
-  "Escape aborts generation without closing Pi; reload recovers it; cancel leaves an unrelated split",
+  "interrupt and reload preserve Pi; cancel preserves a sibling split",
   { timeout: 30_000 },
   async (t) => {
     const f = await fixture(t);
@@ -1086,7 +1265,8 @@ test(
     const { writeFileSync } = require("node:fs");
     const dir = process.env.PI_REXLINGS_RUN_DIR;
     writeFileSync(dir + "/result.json", JSON.stringify({
-      version: 1, id: dir.split("/").pop(), outcome: "completed", text: "Saved before exit", session: null,
+      version: 1, id: dir.split("/").pop(), outcome: "completed",
+      text: "Saved before exit", session: null,
     }));
     setInterval(() => {}, 10000);
   `,

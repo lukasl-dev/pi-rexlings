@@ -26,7 +26,7 @@ function message(
   };
 }
 
-test("child completion preserves the actual answer, including intentionally empty responses", () => {
+test("completion preserves empty answers", () => {
   assert.deepEqual(completion(message("stop")), {
     outcome: "completed",
     text: "Answer",
@@ -37,7 +37,7 @@ test("child completion preserves the actual answer, including intentionally empt
   });
 });
 
-test("missing, errored or aborted assistant messages never become successful task results", () => {
+test("missing, errored and aborted turns never succeed", () => {
   assert.equal(completion(undefined).outcome, "failed");
   assert.deepEqual(
     completion({ ...message("error"), errorMessage: "Provider denied access" }),

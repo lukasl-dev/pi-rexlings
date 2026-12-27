@@ -48,7 +48,8 @@ export function parseConfig(value: unknown): Config {
     !/^(?:[a-z0-9][a-z0-9-]{0,11})?$/.test(prefix)
   ) {
     throw new Error(
-      "terminal.prefix needs 0–12 lowercase letters, digits or hyphens; nonempty prefixes must start with a letter or digit",
+      "terminal.prefix needs 0–12 lowercase letters, digits or hyphens; " +
+        "nonempty prefixes must start with a letter or digit",
     );
   }
   if (
@@ -75,9 +76,8 @@ export function readConfig(directory = agentDirectory()): Config {
     return parseConfig(JSON.parse(readFileSync(path, "utf8")) as unknown);
   } catch (error) {
     if (object(error) && error.code === "ENOENT") return parseConfig({});
-    throw new Error(
-      `Cannot load ${path}: ${error instanceof Error ? error.message : String(error)}`,
-    );
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new Error(`Cannot load ${path}: ${reason}`);
   }
 }
 
@@ -164,7 +164,8 @@ export function terminalName(
     return name;
   }
   for (let i = 0; i < 32; i++) {
-    const name = `${config.prefix}${first[pick(first.length)]}-${second[pick(second.length)]}`;
+    const adjective = first[pick(first.length)];
+    const name = `${config.prefix}${adjective}-${second[pick(second.length)]}`;
     if (!used.has(name)) return name;
   }
   throw new Error("Cannot allocate a unique short terminal name; try again");
@@ -173,7 +174,8 @@ export function terminalName(
 export function validateName(name: string): void {
   if (!/^[a-z0-9][a-z0-9._-]{0,31}$/.test(name)) {
     throw new Error(
-      "Terminal names need 1–32 lowercase letters, digits, dots, hyphens or underscores",
+      "Terminal names need 1–32 lowercase letters, digits, dots, " +
+        "hyphens or underscores",
     );
   }
 }

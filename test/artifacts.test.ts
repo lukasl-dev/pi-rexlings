@@ -7,7 +7,7 @@ import {
   type Run,
 } from "../src/artifacts.ts";
 
-test("result tags are literal values, not values that stringify to a tag", () => {
+test("result tags require literal strings", () => {
   const result: ChildResult = {
     version: 1,
     id: "run-id",

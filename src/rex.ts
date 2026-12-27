@@ -37,7 +37,7 @@ export class Rex {
 
   constructor(env: NodeJS.ProcessEnv, command = "rex", remote?: string) {
     this.env = { ...env };
-    // Neither an inherited remote selector nor an app's focus identifies the parent.
+    // Do not inherit the caller's remote selector or client focus.
     for (const key of ["REX_SERVER", "REX_CLIENT", "REX_SESSION", "REX_BLOCK"])
       delete this.env[key];
     const address = env.REX_SERVER;
@@ -80,7 +80,8 @@ export class Rex {
         identity.endpoint !== this.#identity.endpoint)
     )
       throw new Error(
-        "The Rex server changed; refusing to control runs from the old instance",
+        "The Rex server changed; refusing to control runs from the old " +
+          "instance",
       );
     return (this.#identity ??= identity);
   }
@@ -225,7 +226,7 @@ export class Rex {
       window_id: window,
       muted: true,
     });
-    // Mute belongs to each app, not the server. A refusing app must not block the others.
+    // A client refusing a mute must not block other clients.
     await Promise.allSettled(
       value.clients.flatMap((client: unknown) =>
         object(client) &&
@@ -251,6 +252,15 @@ export class Rex {
             ]
           : [],
       ),
+    );
+  }
+
+  async copy(source: string, target: string, recursive = false): Promise<void> {
+    this.#connected();
+    await this.#text(
+      ["cp", ...(recursive ? ["-r"] : []), "--", source, target],
+      undefined,
+      120_000,
     );
   }
 
@@ -388,7 +398,7 @@ export class Rex {
       maxBuffer: 2 * 1024 * 1024,
     });
     if (input !== undefined) {
-      // Never put task text in the local CLI's argv or in Rex's launch arguments.
+      // Keep task text out of argv.
       call.child.stdin?.on("error", () => {}).end(input);
     }
     const { stdout } = await call.catch((error: unknown) => {

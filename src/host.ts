@@ -1,6 +1,6 @@
 import type { ChildProcess } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
-import { readdirSync, statSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { rmSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
@@ -22,6 +22,7 @@ import {
   uuid,
   type ChildResult,
   type FinishedRun,
+  type LiveRun,
   type Run,
   type Thinking,
 } from "./artifacts.ts";
@@ -40,8 +41,20 @@ import {
   runtimeStartupMs,
 } from "./runtime.ts";
 
+import { prepareSession, type PiSession } from "./sessions.ts";
+import { claimSession, sessionKey } from "./ownership.ts";
+import { SharedRecord } from "./record.ts";
+import { Channel, remotePath } from "./channel.ts";
+import { parseEvent, type Envelope, type Command, type Mode } from "./mail.ts";
+
+export type Notification = Exclude<Envelope, { kind: "note" }>;
+
 export interface Launch {
-  task: string;
+  piSession?: PiSession;
+  persistent?: boolean;
+  sharedRecord?: boolean;
+  sendTo?: string[];
+  task?: string;
   name?: string;
   session?: string;
   host?: string;
@@ -58,6 +71,8 @@ export interface HostOptions {
   directory?: string;
   env?: NodeJS.ProcessEnv;
   rex?: string;
+  sessionFile?: string;
+  onEvent?: (run: Run, event: Notification, path: string) => void;
   onResult: (run: FinishedRun, path: string) => void;
   onChange?: () => void;
 }
@@ -78,6 +93,9 @@ function destinationKey({ rexSession, remoteHost }: Destination): string {
 const reconcileIntervalMs = 3_000;
 
 export class Host {
+  readonly record: SharedRecord;
+  #pending = new Map<string, { run: Run; event: Notification }>();
+  #delivered: ReadonlySet<string> = new Set();
   readonly owner: string;
   readonly root: string;
   readonly #runs = new Map<string, Run>();
@@ -92,6 +110,7 @@ export class Host {
   #queued = new Set<string>();
   #timer: NodeJS.Timeout | undefined;
   #shutdown: Promise<void> | undefined;
+  #release: (() => void) | undefined;
 
   constructor(options: HostOptions) {
     if (!rexId(options.rexSession, "session"))
@@ -101,14 +120,10 @@ export class Host {
     this.#options = options;
     const env = options.env ?? process.env;
     this.#rex = new Rex(env, options.rex);
-    this.owner = createHash("sha256")
-      .update(
-        JSON.stringify([options.session, options.rexSession, options.parent]),
-      )
-      .digest("hex")
-      .slice(0, 24);
+    this.owner = sessionKey(options.session);
     this.#directory = options.directory ?? agentDirectory(options.env);
     this.root = join(this.#directory, "rexlings", "runs", this.owner);
+    this.record = new SharedRecord(this.root);
   }
 
   get runs(): ReadonlyMap<string, Readonly<Run>> {
@@ -117,6 +132,18 @@ export class Host {
 
   async start(delivered: ReadonlySet<string> = new Set()): Promise<void> {
     const snapshot = await this.#snapshot(this.#options);
+    this.#release = claimSession(this.#directory, this.#options.session);
+    try {
+      this.#restore(delivered);
+      await this.#serial(() => this.#refresh(snapshot));
+    } catch (error) {
+      await this.shutdown(true);
+      throw error;
+    }
+  }
+
+  #restore(delivered: ReadonlySet<string>) {
+    this.#delivered = delivered;
     privateDirectory(this.root);
     for (const entry of readdirSync(this.root, { withFileTypes: true })) {
       if (!entry.isDirectory() || !uuid.test(entry.name)) continue;
@@ -129,16 +156,24 @@ export class Host {
         this.#options.rexSession,
       );
       if (delivered.has(run.id)) run.delivered = true;
+      const directory = join(this.root, run.id);
+      for (const file of readdirSync(directory)) {
+        if (!file.startsWith("pending-") || !file.endsWith(".json")) continue;
+        const path = join(directory, file);
+        const event = parseEvent(optionalJson(path), run.id);
+        if (delivered.has(event.id)) rmSync(path);
+        else if (event.kind !== "note")
+          this.#pending.set(event.id, { run, event });
+      }
       run.status = null;
       this.#runs.set(run.id, run);
     }
-    await this.#serial(() => this.#refresh(snapshot));
   }
 
   get active(): boolean {
     return this.#runs
       .values()
-      .some((r) => r.phase !== "finished" || !r.delivered);
+      .some((r) => !r.persistent && (r.phase !== "finished" || !r.delivered));
   }
 
   async hosts(): Promise<string[]> {
@@ -171,16 +206,23 @@ export class Host {
 
   launch(input: Launch): Promise<Run> {
     return this.#serial(async () => {
-      if (this.#shutdown) throw new Error("Rexlings is shutting down");
+      if (!this.#release || this.#shutdown) throw new Error("Host not active");
       const remote = input.host !== undefined;
       if (remote && (!input.session || !absolutePath(input.cwd)))
         throw new Error(
-          "Remote launch requires an explicit session and an absolute destination cwd",
+          "Remote launch requires an explicit session and absolute cwd",
         );
+      if (remote && input.piSession && input.piSession.mode !== "new")
+        throw new Error("Pi history selection requires a local destination");
+      const sendTo = this.#targets(input.sendTo ?? []);
       const cwd = remote ? input.cwd : resolve(input.cwd);
       if (!remote && !statSync(cwd).isDirectory())
         throw new Error(`Not a directory: ${cwd}`);
-      if (!input.task.trim() || input.task.length > 100_000)
+      if (
+        input.task === undefined
+          ? !input.persistent
+          : !input.task.trim() || input.task.length > 100_000
+      )
         throw new Error("Task must contain 1–100000 characters");
       if (
         input.name &&
@@ -195,7 +237,8 @@ export class Host {
           : sessions.filter((candidate) => candidate.name === input.session);
         if (matches.length !== 1)
           throw new Error(
-            `${matches.length ? "Ambiguous" : "Unknown"} Rex session: ${input.session}. Use rex_sessions_list and a full ID.`,
+            (matches.length ? "Ambiguous" : "Unknown") +
+              ` Rex session: ${input.session}. Use rex_sessions_list.`,
           );
         rexSession = matches[0]!.id;
       }
@@ -209,11 +252,15 @@ export class Host {
       const rex = this.#server(input.host);
       const bundle = remote ? runtimeBundle() : undefined;
       const used = new Set([...blocks.values()].map((b) => b.label));
+      used.add("parent");
       for (const run of this.runs.values()) used.add(run.name);
       const run: Run = {
         version: 1,
         id: randomUUID(),
         owner: this.owner,
+        persistent: input.persistent ?? false,
+        sharedRecord: input.sharedRecord ?? false,
+        sendTo,
         name: terminalName(this.#options.config.terminal, input.name, used),
         taskName: input.name ?? "",
         cwd,
@@ -234,17 +281,39 @@ export class Host {
       };
       const task = parseTask({
         version: 1,
+        persistent: run.persistent,
+        sharedRecord: run.sharedRecord,
+        sendTo,
         name: run.name,
         rexSession,
         cwd,
         model: input.model,
         thinking: input.thinking,
-        text:
-          `${input.task}\n\nYou are a delegated child. Do not launch other agents. ` +
-          `Do not push, merge, deploy or remove worktrees unless the task explicitly authorizes it. ` +
-          `Give your final answer normally; the host delivers it automatically. Use caller_ping if blocked.\n`,
+        text: !input.task
+          ? ""
+          : `${input.task}\n\nYou are a delegated child. ` +
+            "Do not launch agents. Do not push, merge, deploy or remove " +
+            "worktrees unless the task explicitly authorizes it. " +
+            "Give your final answer normally; it is delivered automatically. " +
+            "Use caller_ping if blocked.\n",
       });
       const directory = join(this.root, run.id);
+      privateDirectory(directory);
+      if (!remote) {
+        const path = prepareSession(
+          input.piSession ?? { mode: "new" },
+          directory,
+          cwd,
+          this.#options.sessionFile,
+        );
+        if (
+          this.runs
+            .values()
+            .some((r) => r.phase !== "finished" && r.sessionFile === path)
+        )
+          throw new Error("Pi session is already live");
+        run.sessionFile = path;
+      }
       const env = this.#options.env ?? process.env;
       const command = this.#options.config.piCommand;
       const argv = bundle
@@ -264,9 +333,9 @@ export class Host {
             `PATH=${env.PATH ?? ""}`,
             executable(command[0]!, env),
             ...command.slice(1),
-            ...piArgs(directory, task),
+            ...piArgs(directory, task, run.sessionFile),
           ];
-      privateDirectory(directory);
+      atomicJson(join(directory, "task.json"), task);
       writeFileSync(join(directory, "task.md"), task.text, {
         mode: 0o600,
         flag: "wx",
@@ -299,7 +368,7 @@ export class Host {
               (await rex.exited(rexSession, location.terminal)) !== null
             )
               throw new Error(
-                `Rexlings launcher did not become ready for task input${screen.trim() ? `: ${screen.trim().slice(0, 500)}` : ""}`,
+                "Rexlings launcher not ready: " + screen.trim().slice(0, 500),
               );
             await delay(60);
           }
@@ -318,6 +387,141 @@ export class Host {
       this.#wake();
       return structuredClone(run);
     });
+  }
+
+  message(target: string, text: string, mode: Mode = "followUp") {
+    return this.#serial(async () => {
+      const run = this.#find(target);
+      if (!text.trim() || text.length > 16000)
+        throw new Error("Invalid message");
+      await this.#send(run, {
+        kind: "message",
+        id: randomUUID(),
+        text,
+        mode,
+        from: "parent",
+      });
+    });
+  }
+
+  permissions(target: string, targets: string[]) {
+    return this.#serial(async () => {
+      const run = this.#find(target);
+      const sendTo = this.#targets(targets);
+      if (sendTo.includes(run.name)) throw new Error("Cannot message self");
+      await this.#send(run, { kind: "permissions", sendTo });
+      this.#update(run, { sendTo });
+      return sendTo;
+    });
+  }
+
+  #targets(targets: string[]) {
+    return [
+      ...new Set(
+        targets.map((to) => {
+          if (to === "parent") return to;
+          const run = this.#find(to);
+          if (run.phase === "finished") throw new Error(`${to} is closed`);
+          return run.name;
+        }),
+      ),
+    ];
+  }
+
+  async #channel(run: Run) {
+    if (run.remoteHost && !run.remoteDirectory) {
+      const ready = await this.#readRemote(run, "ready");
+      if (
+        !object(ready) ||
+        ready.id !== run.id ||
+        ready.terminal !== run.terminal ||
+        ready.rexSession !== run.rexSession
+      )
+        throw new Error("Remote mailbox does not match the Rex launch");
+      this.#update(run, {
+        remoteDirectory: remotePath(ready.directory, run.id),
+      });
+    }
+    return new Channel(this.root, run, this.#server(run.remoteHost));
+  }
+
+  async #send(run: Run, command: Command) {
+    if (this.#shutdown || run.phase === "finished" || run.cancelled)
+      throw new Error(`${run.name} is not available`);
+    if (run.remoteHost) {
+      const { instance, hostId } = await this.#identify(run.remoteHost);
+      if (run.instance !== instance || run.remoteHostId !== hostId)
+        throw new Error("Remote Rex identity changed");
+    }
+    const channel = await this.#channel(run);
+    const sent = (run.sent ?? 0) + 1;
+    await channel.send(sent, command);
+    this.#update(run, {
+      sent,
+      ...(run.phase === "interrupted" &&
+        command.kind === "message" &&
+        command.mode !== "nextTurn" && { phase: "running" as const }),
+    });
+  }
+
+  async #exchange(run: LiveRun, live: boolean) {
+    if (!run.persistent && !run.sharedRecord && !run.sendTo?.length) return;
+    const channel = await this.#channel(run);
+    const events = channel.events(run.id, run.received ?? 0);
+    for await (const event of events) {
+      if (this.#shutdown) return;
+      switch (event.kind) {
+        case "report":
+          if (run.persistent) {
+            await channel.collect(event.result);
+            this.#notify(run, event);
+          }
+          break;
+        case "note":
+          if (run.sharedRecord)
+            this.record.append(event.id, run.name, event.text);
+          break;
+        case "message": {
+          if (!run.sendTo?.includes(event.to)) break;
+          if (event.to === "parent") this.#notify(run, event);
+          else {
+            const peer = this.#find(event.to);
+            if (peer.phase !== "finished" && !peer.cancelled)
+              await this.#send(peer, { ...event, from: run.name });
+          }
+          break;
+        }
+      }
+      this.#update(run, { received: (run.received ?? 0) + 1 });
+    }
+    if (live && run.sharedRecord) {
+      const notes = this.record.read();
+      const recordHead = notes.at(-1)?.id;
+      if (recordHead && recordHead !== run.recordHead) {
+        await this.#send(run, { kind: "record", notes });
+        this.#update(run, { recordHead });
+      }
+    }
+  }
+
+  #notify(run: Run, event: Notification) {
+    if (this.#delivered.has(event.id)) return;
+    const path = join(this.root, run.id);
+    const pending = join(path, `pending-${event.id}.json`);
+    atomicJson(pending, event);
+    this.#pending.set(event.id, { run, event });
+  }
+
+  #flush() {
+    for (const [id, { run, event }] of this.#pending) {
+      if (this.#queued.has(id)) continue;
+      try {
+        this.#options.onEvent?.(run, event, join(this.root, run.id));
+        this.#queued.add(id);
+      } catch (error) {
+        this.problem = detail(error);
+      }
+    }
   }
 
   interrupt(target: string): Promise<{ sent: true; run: Run }> {
@@ -352,6 +556,15 @@ export class Host {
 
   acknowledge(id: string): Promise<void> {
     return this.#serial(async () => {
+      const pending = this.#pending.get(id);
+      if (pending) {
+        rmSync(join(this.root, pending.run.id, `pending-${id}.json`), {
+          force: true,
+        });
+        this.#pending.delete(id);
+        this.#queued.delete(id);
+        return;
+      }
       const run = this.#runs.get(id);
       if (run?.phase === "finished") {
         this.#update(run, { delivered: true });
@@ -367,7 +580,7 @@ export class Host {
     return (this.#shutdown = this.#serial(async () => {
       if (preserve) return;
       const live = [...this.#runs.values()].filter(
-        (r) => r.phase !== "finished",
+        (r) => !r.persistent && r.phase !== "finished",
       );
       for (const runs of Map.groupBy(live, destinationKey).values()) {
         const snapshot = this.#snapshot(runs[0]!);
@@ -376,9 +589,10 @@ export class Host {
       const unresolved = live.filter((r) => r.phase !== "finished");
       if (unresolved.length)
         throw new Error(
-          `Rexlings could not confirm exit of: ${unresolved.map((r) => r.name).join(", ")}`,
+          "Rexlings could not confirm exit of: " +
+            unresolved.map((r) => r.name).join(", "),
         );
-    }));
+    }).finally(() => this.#release?.()));
   }
 
   #serial<T>(work: () => Promise<T>): Promise<T> {
@@ -524,6 +738,7 @@ export class Host {
       }
     }
     if (this.#shutdown) return;
+    this.#flush();
     for (const run of this.runs.values()) this.#deliver(run);
     const live = new Set(
       this.#runs
@@ -535,9 +750,10 @@ export class Host {
       if (!live.has(session)) this.#unsubscribe(session);
     if (
       live.size ||
+      this.#pending.keys().some((id) => !this.#queued.has(id)) ||
       this.runs.values().some((r) => !r.delivered && !this.#queued.has(r.id))
     ) {
-      // The stream can miss a fast exit during subscription; Rex can also retain a failed terminal.
+      // Rex can exit before subscription or keep a failed terminal.
       this.#wake(reconcileIntervalMs);
     }
     this.#options.onChange?.();
@@ -546,6 +762,7 @@ export class Host {
   async #observe(
     run: Run,
     { instance, hostId, blocks, missing }: Snapshot,
+    cancelling = false,
   ): Promise<string | undefined> {
     if (run.phase === "finished") return;
     if (
@@ -592,7 +809,7 @@ export class Host {
       );
     window ??= block?.window ?? null;
     if (!missing && !block && !run.terminal) {
-      // The bridge can publish its ID after list_blocks. The next snapshot must agree the block is absent.
+      // A ready file can postdate this snapshot. Confirm on the next.
       this.#update(run, { terminal, phase });
       this.#wake();
       return;
@@ -603,6 +820,8 @@ export class Host {
         : missing
           ? "session closed"
           : "block closed";
+    if (!missing && !run.cancelled && !cancelling)
+      await this.#exchange(run, exit === null);
     if (exit === null) {
       this.#update(run, {
         terminal,
@@ -613,7 +832,7 @@ export class Host {
       return terminal ?? undefined;
     }
 
-    // The bridge publishes before shutdown. Only read and deliver its report after Rex confirms exit.
+    // Only terminal reports require Rex to confirm exit.
     let result = run.cancelled
       ? this.#result(run, "cancelled", "Cancelled by parent")
       : this.#result(
@@ -633,16 +852,18 @@ export class Host {
             atomicJson(join(directory, "result.json"), result);
         } else if (missing) {
           result.text =
-            "The destination Rex session was removed. Any saved report remains on the destination host.";
+            "Rex session removed. Reports remain on the destination host.";
         }
       } else
         try {
           const payload = optionalJson(join(directory, "result.json"));
           if (payload !== undefined) result = parseResult(payload, run.id);
         } catch (error) {
-          result.text = `Could not read the exited child's report: ${detail(error)}`;
+          result.text = "Cannot read child report: " + detail(error);
         }
     }
+    if (result.outputs?.length && run.remoteHost)
+      await (await this.#channel(run)).collect(result);
     this.#update(run, {
       terminal,
       window,
@@ -657,7 +878,7 @@ export class Host {
     snapshot: Snapshot | Promise<Snapshot>,
   ): Promise<void> {
     try {
-      const block = await this.#observe(run, await snapshot);
+      const block = await this.#observe(run, await snapshot, true);
       if (run.phase === "finished") return;
       this.#update(run, { cancelled: true });
       if (!block)
@@ -692,14 +913,22 @@ export class Host {
     };
   }
 
-  #update(run: Run, patch: Partial<Run>): void {
+  #update(
+    run: Run,
+    patch: Partial<Omit<Run, "phase" | "result">> &
+      (
+        | { phase?: LiveRun["phase"]; result?: never }
+        | Pick<FinishedRun, "phase" | "result">
+      ),
+  ): void {
     if (
       Object.entries(patch).every(
         ([key, value]) => run[key as keyof Run] === value,
       )
     )
       return;
-    const next = { ...run, ...patch };
+    const next = { ...run };
+    Object.assign(next, patch);
     saveRun(this.root, next);
     Object.assign(run, patch);
   }
@@ -714,10 +943,7 @@ export class Host {
       return;
     this.#queued.add(run.id);
     try {
-      this.#options.onResult(
-        { ...run, phase: "finished", result: { ...run.result } },
-        join(this.root, run.id),
-      );
+      this.#options.onResult(structuredClone(run), join(this.root, run.id));
     } catch (error) {
       this.#queued.delete(run.id);
       this.problem = `Result delivery failed: ${detail(error)}`;

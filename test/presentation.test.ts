@@ -10,19 +10,29 @@ import {
   visibleWidth,
   type Component,
 } from "@earendil-works/pi-tui";
-import { theme } from "../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/theme.js";
+
 import {
   agentListText,
   agentReport,
   agentTool,
   agentWidget,
 } from "../src/presentation.ts";
-import type { Run } from "../src/artifacts.ts";
+import type { Run, LiveRun, FinishedRun } from "../src/artifacts.ts";
 
+const themeModule =
+  "../node_modules/@earendil-works/pi-coding-agent/" +
+  "dist/modes/interactive/theme/theme.js";
 initTheme("dark", false);
+const { theme } = await import(themeModule);
 
-function run(overrides: Partial<Run> = {}): Run {
-  return {
+function run(
+  overrides:
+    | Partial<LiveRun>
+    | (Partial<FinishedRun> & {
+        phase: "finished";
+      }) = {},
+): Run {
+  const base: LiveRun = {
     version: 1,
     id: "run-id",
     owner: "owner",
@@ -42,7 +52,18 @@ function run(overrides: Partial<Run> = {}): Run {
     status: "working",
     problem: null,
     result: null,
+  };
+  if (overrides.phase !== "finished") return { ...base, ...overrides };
+  return {
+    ...base,
     ...overrides,
+    result: overrides.result ?? {
+      id: base.id,
+      version: 1,
+      outcome: "completed",
+      text: "",
+      session: null,
+    },
   };
 }
 
@@ -94,7 +115,7 @@ function report(details: unknown, expanded = false): Component {
   return component;
 }
 
-test("agent widget aligns identity, state and task without claiming idle or interrupted agents finished", () => {
+test("widget distinguishes idle, interrupted and finished agents", () => {
   const widget = agentWidget(
     [
       run(),
@@ -147,7 +168,7 @@ test("folded agent widget surfaces late problems and stays bounded", () => {
   );
 });
 
-test("widgets fit narrow columns, preserve status and do not emit supplied terminal controls", () => {
+test("narrow widgets exclude terminal controls", () => {
   const widget = agentWidget(
     [
       run({
@@ -176,7 +197,7 @@ test("widgets fit narrow columns, preserve status and do not emit supplied termi
   assert.match(plain(widget, 120), /second line/);
 });
 
-test("tool rendering keeps task details expandable and model-facing results untouched", () => {
+test("rendering preserves model-facing results", () => {
   const renderer = agentTool("launch");
   const args = {
     name: "review",
@@ -268,7 +289,7 @@ test("tool rendering keeps task details expandable and model-facing results unto
   for (const line of narrowCall.render(32)) assert.ok(visibleWidth(line) <= 32);
 });
 
-test("agent lists expand beyond the compact limit and preserve fallback output", () => {
+test("agent lists expand and preserve fallback output", () => {
   const renderer = agentTool("list").renderResult!;
   const result: AgentToolResult<unknown> = {
     content: [],
@@ -311,7 +332,7 @@ test("agent lists expand beyond the compact limit and preserve fallback output",
   );
 });
 
-test("cancellation presentation distinguishes unconfirmed, cancelled and already-completed runs", () => {
+test("cancellation distinguishes unconfirmed and finished runs", () => {
   const renderer = agentTool("cancel").renderResult!;
   const show = (confirmed: boolean, value: Run) =>
     plain(
@@ -362,12 +383,14 @@ test("cancellation presentation distinguishes unconfirmed, cancelled and already
   );
 });
 
-test("reports show a short Markdown preview, expand to evidence paths, and retain all outcomes", () => {
+test("reports expand from a preview to evidence paths", () => {
   const details = {
     name: "moss-fox",
     taskName: "Review login",
     outcome: "completed",
-    text: "**Checked login.**\n\n- First finding\n- Second finding\n- Third finding\n- Fourth finding",
+    text:
+      "**Checked login.**\n\n- First finding\n- Second finding\n" +
+      "- Third finding\n- Fourth finding",
     path: "/private/result",
     session: "/private/session.jsonl",
   };
@@ -434,7 +457,7 @@ test("reports show a short Markdown preview, expand to evidence paths, and retai
   );
 });
 
-test("renderer invalidation follows the active theme instead of retaining coloured widget strings", () => {
+test("invalidated widgets follow the active theme", () => {
   const widget = agentWidget([run()], undefined, theme);
   const dark = widget.render(100).join("\n");
   initTheme("light", false);

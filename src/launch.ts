@@ -81,6 +81,9 @@ export interface Task {
   model: string;
   thinking: Thinking;
   text: string;
+  persistent?: boolean;
+  sharedRecord?: boolean;
+  sendTo?: string[];
 }
 
 export function parseTask(value: unknown): Task {
@@ -94,7 +97,13 @@ export function parseTask(value: unknown): Task {
     !/^[^/\x00]+\/[^\x00]+$/.test(value.model) ||
     !thinkingLevels.some((level) => value.thinking === level) ||
     typeof value.text !== "string" ||
-    !value.text.trim() ||
+    (value.persistent !== undefined && typeof value.persistent !== "boolean") ||
+    (value.sharedRecord !== undefined &&
+      typeof value.sharedRecord !== "boolean") ||
+    (value.sendTo !== undefined &&
+      (!Array.isArray(value.sendTo) ||
+        !value.sendTo.every((name) => typeof name === "string"))) ||
+    (!value.text.trim() && !value.persistent) ||
     value.text.length > 101_000
   )
     throw new Error("Invalid Rexlings task");
@@ -102,7 +111,11 @@ export function parseTask(value: unknown): Task {
   return value as unknown as Task;
 }
 
-export function piArgs(directory: string, task: Task): string[] {
+export function piArgs(
+  directory: string,
+  task: Task,
+  session = join(directory, "session.jsonl"),
+): string[] {
   const slash = task.model.indexOf("/");
   return [
     "--extension",
@@ -116,9 +129,8 @@ export function piArgs(directory: string, task: Task): string[] {
     "--name",
     task.name,
     "--session",
-    join(directory, "session.jsonl"),
-    "--",
-    `@${join(directory, "task.md")}`,
+    session,
+    ...(task.text ? ["--", `@${join(directory, "task.md")}`] : []),
   ];
 }
 
@@ -203,7 +215,12 @@ async function receiveTask(
         }
       }
       try {
-        atomicJson(join(directory, "ready.json"), { id, rexSession, terminal });
+        atomicJson(join(directory, "ready.json"), {
+          id,
+          rexSession,
+          terminal,
+          directory,
+        });
         input.on("data", onData).once("end", onEnd).once("error", onError);
         console.log(readyLine(id));
       } catch (error) {
@@ -227,6 +244,7 @@ async function launch(
   const directory = join(root, id);
   mkdirSync(directory, { mode: 0o700 });
   try {
+    atomicJson(join(directory, "head.json"), 0);
     const task = await receiveTask(id, directory, rexSession, terminal);
     if (task.rexSession !== rexSession)
       throw new Error("Task does not match this Rex session");
@@ -234,6 +252,7 @@ async function launch(
     const command = readConfig(profile).piCommand;
     const program = executable(command[0]!);
     process.chdir(task.cwd);
+    atomicJson(join(directory, "task.json"), task);
     writeFileSync(join(directory, "task.md"), task.text, {
       mode: 0o600,
       flag: "wx",
@@ -247,7 +266,7 @@ async function launch(
       PI_PROGRAM_STATUS: "1",
     };
     if (process.execve) process.execve(program, [program, ...args], env);
-    // Bun lacks execve. Keep Pi in the Rex terminal's process group and share its PTY.
+    // Bun lacks execve. Share Rex's terminal and process group.
     const child = spawn(program, args, { env, stdio: "inherit" });
     const hangup = () => child.kill("SIGHUP");
     const terminate = () => child.kill("SIGTERM");

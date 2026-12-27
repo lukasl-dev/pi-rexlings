@@ -3,7 +3,15 @@ import { readFileSync } from "node:fs";
 import { uuid } from "./artifacts.ts";
 import { inspectTerminal } from "./launch.ts";
 
-const sources = ["launch.ts", "child.ts", "artifacts.ts", "config.ts"];
+const sources = [
+  "launch.ts",
+  "child.ts",
+  "artifacts.ts",
+  "config.ts",
+  "outputs.ts",
+  "ownership.ts",
+  "mail.ts",
+];
 
 export function runtimeBundle(): { digest: string; payload: string } {
   const payload = JSON.stringify(
@@ -19,7 +27,7 @@ export function runtimeBundle(): { digest: string; payload: string } {
   };
 }
 
-// This function has no imports or closures: Rex starts it before the bundle exists.
+// The remote bootstrap runs before the bundle exists.
 async function bootstrap(
   names: string[],
   inspect: typeof inspectTerminal,
@@ -122,20 +130,27 @@ export const nixRuntimeStarting = "Rexlings is starting Nix Node";
 export const runtimeStartupMs = 120_000;
 
 const selectRuntime = `
-if command -v node >/dev/null 2>&1 && node -e 'if (typeof process.execve !== "function" || !process.features.typescript) process.exit(1)' >/dev/null 2>&1; then
+if command -v node >/dev/null 2>&1 && node -e '
+  if (!process.execve || !process.features.typescript) process.exit(1)
+' >/dev/null 2>&1; then
   exec node -e "$@"
 elif command -v bun >/dev/null 2>&1; then
   exec bun -e "$@"
-elif ! command -v node >/dev/null 2>&1 && command -v nix >/dev/null 2>&1 && command -v nix-shell >/dev/null 2>&1; then
+elif ! command -v node >/dev/null 2>&1 &&
+     command -v nix >/dev/null 2>&1 &&
+     command -v nix-shell >/dev/null 2>&1; then
   printf '%s\\n' '${nixRuntimeStarting}'
-  export REXLINGS_EVAL="$1" REXLINGS_DIGEST="$3" REXLINGS_MODE="$4" REXLINGS_ID="$5" REXLINGS_ARG="$6" REXLINGS_PAYLOAD="\${7-}"
+  export REXLINGS_EVAL="$1" REXLINGS_DIGEST="$3" REXLINGS_MODE="$4"
+  export REXLINGS_ID="$5" REXLINGS_ARG="$6" REXLINGS_PAYLOAD="\${7-}"
   exec nix-shell -p nodejs --run '
-    set -- "$REXLINGS_EVAL" -- "$REXLINGS_DIGEST" "$REXLINGS_MODE" "$REXLINGS_ID" "$REXLINGS_ARG" "$REXLINGS_PAYLOAD"
-    unset REXLINGS_EVAL REXLINGS_DIGEST REXLINGS_MODE REXLINGS_ID REXLINGS_ARG REXLINGS_PAYLOAD
+    set -- "$REXLINGS_EVAL" -- "$REXLINGS_DIGEST" "$REXLINGS_MODE" \\
+      "$REXLINGS_ID" "$REXLINGS_ARG" "$REXLINGS_PAYLOAD"
+    unset REXLINGS_EVAL REXLINGS_DIGEST REXLINGS_MODE
+    unset REXLINGS_ID REXLINGS_ARG REXLINGS_PAYLOAD
     exec node -e "$@"
   '
 fi
-printf '%s\\n' 'Rexlings needs Node 22.18+ or Bun; when neither is installed, it can use nix-shell -p nodejs.' >&2
+echo 'Rexlings needs Node 22.18+, Bun or nix-shell -p nodejs.' >&2
 exit 1
 `;
 
@@ -146,7 +161,9 @@ export function runtimeCommand(
   arg: string,
   payload?: string,
 ): string[] {
-  const code = `(${bootstrap.toString()})(${JSON.stringify(sources)}, (${inspectTerminal.toString()}), ${uuid}).catch(error => { console.error(error.message); process.exitCode = 1; });`;
+  const code = `(${bootstrap.toString()})(
+    ${JSON.stringify(sources)}, (${inspectTerminal.toString()}), ${uuid}
+  ).catch(error => { console.error(error.message); process.exitCode = 1; });`;
   return [
     "/bin/sh",
     "-c",

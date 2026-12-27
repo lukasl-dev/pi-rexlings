@@ -10,6 +10,7 @@ import { dirname, join } from "node:path";
 import { object } from "./config.ts";
 
 const outcomes = ["completed", "failed", "cancelled", "help"] as const;
+
 type Outcome = (typeof outcomes)[number];
 
 export const reportType = "rexlings_result";
@@ -25,6 +26,7 @@ export const thinkingLevels = [
   "xhigh",
   "max",
 ] as const;
+
 export type Thinking = (typeof thinkingLevels)[number];
 
 export interface ChildResult {
@@ -33,6 +35,7 @@ export interface ChildResult {
   outcome: Outcome;
   text: string;
   session: string | null;
+  outputs?: string[];
 }
 
 const phases = [
@@ -57,7 +60,7 @@ export function rexId(
   );
 }
 
-export interface Run {
+interface Agent {
   version: 1;
   id: string;
   owner: string;
@@ -72,17 +75,33 @@ export interface Run {
   remoteHost?: string;
   remoteHostId?: string;
   runtime?: string;
+  persistent?: boolean;
+  sharedRecord?: boolean;
+  sendTo?: string[];
+  sessionFile?: string;
+  remoteDirectory?: string;
+  received?: number;
+  sent?: number;
+  recordHead?: string;
   window: string | null;
   terminal: string | null;
   cancelled: boolean;
   delivered: boolean;
-  phase: (typeof phases)[number];
   status: string | null;
   problem: string | null;
-  result: ChildResult | null;
 }
 
-export type FinishedRun = Run & { phase: "finished"; result: ChildResult };
+export type LiveRun = Agent & {
+  phase: Exclude<(typeof phases)[number], "finished">;
+  result: null;
+};
+
+export type FinishedRun = Agent & {
+  phase: "finished";
+  result: ChildResult;
+};
+
+export type Run = LiveRun | FinishedRun;
 
 export function privateDirectory(path: string): void {
   mkdirSync(path, { recursive: true, mode: 0o700 });
@@ -124,6 +143,11 @@ export function parseResult(value: unknown, id: string): ChildResult {
     value.id !== id ||
     !outcomes.some((outcome) => outcome === value.outcome) ||
     typeof value.text !== "string" ||
+    (value.outputs !== undefined &&
+      (!Array.isArray(value.outputs) ||
+        !value.outputs.every(
+          (id) => typeof id === "string" && uuid.test(id),
+        ))) ||
     !(value.session === null || typeof value.session === "string")
   ) {
     throw new Error(`Invalid result artifact for run ${id}`);
@@ -141,6 +165,18 @@ export function parseRun(
     !object(value) ||
     value.version !== 1 ||
     value.owner !== owner ||
+    ![value.persistent, value.sharedRecord].every(
+      (v) => v === undefined || typeof v === "boolean",
+    ) ||
+    ![value.received, value.sent].every(
+      (v) => v === undefined || (Number.isSafeInteger(v) && Number(v) >= 0),
+    ) ||
+    ![value.remoteDirectory, value.sessionFile, value.recordHead].every(
+      (v) => v === undefined || typeof v === "string",
+    ) ||
+    (value.sendTo !== undefined &&
+      (!Array.isArray(value.sendTo) ||
+        !value.sendTo.every((v) => typeof v === "string"))) ||
     value.id !== id ||
     !["name", "taskName", "cwd", "model"].every(
       (k) => typeof value[k] === "string",
@@ -185,7 +221,7 @@ export function parseRun(
       throw new Error(`Finished run has no result: ${id}`);
     return { ...value, rexSession } as unknown as FinishedRun;
   }
-  // Earlier manifests copied the report before the child exited. Read it from result.json on exit instead.
+  // Legacy finalizing runs published before Rex confirmed exit.
   return {
     ...value,
     rexSession,

@@ -3,7 +3,7 @@ import test from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import extension from "../src/extension.ts";
 
-test("normal profile discovery does not register a delegation host inside a child", () => {
+test("children never register the parent host", () => {
   const previous = process.env.PI_REXLINGS_RUN_DIR;
   process.env.PI_REXLINGS_RUN_DIR = "/child-run";
   let accesses = 0;

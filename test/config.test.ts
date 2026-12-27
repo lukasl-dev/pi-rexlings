@@ -23,7 +23,7 @@ test("muting child tabs requires an explicit boolean", () => {
     assert.throws(() => parseConfig({ terminal: { mute } }), /terminal.mute/);
 });
 
-test("name allocation retries occupied combinations and fails boundedly", () => {
+test("name allocation retries are bounded", () => {
   const used = new Set(["amber-bear"]);
   let picks = 0;
   assert.equal(
@@ -85,7 +85,7 @@ test("prefixes produce valid names in both naming modes", () => {
   }
 });
 
-test("configuration rejects misspellings and unsupported grouping instead of silently ignoring them", () => {
+test("configuration rejects unknown options and grouping", () => {
   for (const value of [
     null,
     [],

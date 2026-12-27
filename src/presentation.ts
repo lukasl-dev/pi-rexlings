@@ -55,7 +55,9 @@ export function agentListText(runs: readonly Run[]): string {
       .filter((run) => run !== undefined)
       .map(
         (run) =>
-          `${run.name} · ${runState(run).label} · ${run.window || "pending"}${run.taskName ? ` · ${run.taskName}` : ""}` +
+          `${run.name} · ${runState(run).label} · ` +
+          (run.window || "pending") +
+          (run.taskName ? ` · ${run.taskName}` : "") +
           (run.problem ? `\n  ${singleLine(run.problem)}` : ""),
       )
       .join("\n") || "No delegated agents"
@@ -300,7 +302,8 @@ function agentRows(
     if (width >= 60) {
       const name = truncateToWidth(run.name, nameWidth, "…", true);
       lines.push(
-        `  ${theme.fg("accent", name)}  ${theme.fg(state.color, state.label.padEnd(stateWidth))}` +
+        `  ${theme.fg("accent", name)}  ` +
+          theme.fg(state.color, state.label.padEnd(stateWidth)) +
           (run.taskName ? theme.fg("muted", `  ${run.taskName}`) : ""),
       );
     } else {
