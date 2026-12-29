@@ -15,31 +15,52 @@ import {
   visibleWidth,
   type Component,
 } from "@earendil-works/pi-tui";
-import { previewLimit, type Run } from "./artifacts.ts";
+import {
+  previewLimit,
+  type ConnectedRun,
+  type LiveRun,
+  type Run,
+} from "./artifacts.ts";
 import { object } from "./config.ts";
+
+interface StateBadge {
+  label: string;
+  color: ThemeColor;
+}
 
 export function agentWidget(
   runs: readonly Run[],
   problem: string | undefined,
   theme: Theme,
 ): Component {
-  const active = runs.filter((run) => run.phase !== "finished");
+  const live = runs.filter((run): run is LiveRun => run.phase !== "finished");
+  const active = live.filter((run): run is ConnectedRun => !run.disconnected);
+  const disconnected = live.length - active.length;
+
   const views = active.map(runView).filter((run) => run !== undefined);
   const warnings = views.filter((run) => run.problem).length;
   // Keep actionable problems visible even when the list is folded.
   views.sort((a, b) => Number(Boolean(b.problem)) - Number(Boolean(a.problem)));
+
   return {
     render(width) {
       if (width < 1) return [];
-      return [
+
+      const header =
         theme.fg("accent", theme.bold("Agents")) +
-          theme.fg("dim", ` · ${active.length} active`) +
-          (warnings
-            ? theme.fg(
-                "warning",
-                ` · ${warnings} warning${warnings === 1 ? "" : "s"}`,
-              )
-            : ""),
+        theme.fg("dim", ` · ${active.length} active`) +
+        (disconnected
+          ? theme.fg("muted", ` · ${disconnected} disconnected`)
+          : "") +
+        (warnings
+          ? theme.fg(
+              "warning",
+              ` · ${warnings} warning${warnings === 1 ? "" : "s"}`,
+            )
+          : "");
+
+      return [
+        header,
         ...(problem ? [theme.fg("warning", `  ${singleLine(problem)}`)] : []),
         ...agentRows(views, theme, width, 4),
       ].map((line) => truncateToWidth(line, width));
@@ -267,6 +288,7 @@ function runView(value: unknown) {
     phase: field(value, "phase"),
     status: field(value, "status"),
     cancelled: value.cancelled === true,
+    disconnected: value.disconnected === true,
     problem: field(value, "problem"),
     outcome:
       field(value, "outcome") ||
@@ -327,32 +349,40 @@ function agentRows(
   return lines.map((line) => truncateToWidth(line, width));
 }
 
-function runState(run: RunView): { label: string; color: ThemeColor } {
+function runState(run: RunView): StateBadge {
   if (run.phase === "finished")
     return outcome(run.outcome || (run.problem ? "failed" : ""));
+
+  if (run.disconnected) return { label: "Disconnected", color: "muted" };
   if (run.problem || run.phase === "uncertain")
     return { label: "Check", color: "warning" };
   if (run.cancelled) return { label: "Cancelling", color: "warning" };
+
   if (run.phase === "interrupted")
     return { label: "Interrupted", color: "warning" };
   if (run.phase === "finalizing") return { label: "Finishing", color: "muted" };
   if (run.phase === "starting") return { label: "Starting", color: "dim" };
+
   if (run.status === "working") return { label: "Working", color: "accent" };
   if (run.status === "blocked") return { label: "Blocked", color: "warning" };
   if (run.status === "idle") return { label: "Idle", color: "muted" };
   return { label: "Running", color: "muted" };
 }
 
-function outcome(value: string): { label: string; color: ThemeColor } {
+function outcome(value: string): StateBadge {
   switch (value) {
     case "completed":
       return { label: "Completed", color: "success" };
     case "failed":
       return { label: "Failed", color: "error" };
-    case "cancelled":
-      return { label: "Cancelled", color: "muted" };
     case "help":
       return { label: "Needs help", color: "warning" };
+    case "cancelled":
+      return { label: "Cancelled", color: "muted" };
+    case "lost":
+      return { label: "Lost", color: "muted" };
+    case "forgotten":
+      return { label: "Forgotten", color: "muted" };
     default:
       return { label: "Finished", color: "muted" };
   }

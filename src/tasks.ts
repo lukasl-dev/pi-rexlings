@@ -3,13 +3,31 @@ import { join } from "node:path";
 import {
   atomicJson,
   optionalJson,
+  parseResult,
   uuid,
+  type Activity,
   type ChildResult,
+  type LivePhase,
+  type Outcome,
   type PendingTask,
   type Run,
 } from "./artifacts.ts";
 import { object } from "./config.ts";
 import { messageLimit } from "./mail.ts";
+
+export type TaskStatus =
+  | {
+      id: string;
+      task: Record<string, unknown>;
+      phase: Outcome;
+      result: ChildResult;
+    }
+  | {
+      id: string;
+      task: Record<string, unknown>;
+      phase: "cancelled" | "queued" | Activity | LivePhase;
+      result?: never;
+    };
 
 // Only the ordered IDs belong in run.json. An agent's history and task
 // bodies can grow independently of the bounded supervision manifest.
@@ -57,14 +75,27 @@ export function saveAnswer(directory: string, result: ChildResult): void {
   atomicJson(join(directory, `answer-${result.assignment}.json`), result);
 }
 
-export function taskStatus(directory: string, run: Run, id: string) {
+export function taskStatus(
+  directory: string,
+  run: Run,
+  id: string,
+): TaskStatus {
   if (!uuid.test(id)) throw new Error("Invalid assignment ID");
   const task = optionalJson(join(directory, `task-${id}.json`));
   if (!object(task)) throw new Error("Unknown assignment");
 
-  const result = optionalJson(join(directory, `answer-${id}.json`));
-  if (object(result)) return { id, task, phase: result.outcome, result };
-  if (run.phase === "finished") return { id, task, phase: "cancelled" };
+  const saved = optionalJson(join(directory, `answer-${id}.json`));
+  if (saved !== undefined) {
+    const result = parseResult(saved, run.id);
+    return { id, task, phase: result.outcome, result };
+  }
+
+  if (run.phase === "finished") {
+    if (run.assignment === id)
+      return { id, task, phase: run.result.outcome, result: run.result };
+    return { id, task, phase: "cancelled" };
+  }
+
   const phase = run.assignment === id ? (run.activity ?? run.phase) : "queued";
   return { id, task, phase };
 }

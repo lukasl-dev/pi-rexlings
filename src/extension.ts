@@ -90,6 +90,7 @@ function summary(run: Run) {
     name: run.name,
     taskName: run.taskName,
     phase: run.phase,
+    disconnected: run.phase !== "finished" && run.disconnected === true,
     activity: run.phase === "finished" ? undefined : run.activity,
     assignment: run.assignment,
     queued: run.queue,
@@ -212,7 +213,7 @@ export default function extension(pi: ExtensionAPI): void {
         config: readConfig(),
         onChange: () => {
           if (host !== next || ctx.mode !== "tui") return;
-          const runs = [...next.runs.values()];
+          const runs = next.list();
           const problem = next.problem;
           ctx.ui.setWidget(
             "rexlings",
@@ -679,6 +680,7 @@ export default function extension(pi: ExtensionAPI): void {
       return result({ sent, run: summary(run) });
     },
   });
+
   pi.registerTool({
     ...agentTool("cancel"),
     name: "rex_subagent_cancel",
@@ -692,6 +694,32 @@ export default function extension(pi: ExtensionAPI): void {
       return result({ confirmed, run: summary(run) });
     },
   });
+
+  pi.registerTool({
+    name: "rex_subagent_forget",
+    label: "Forget child",
+    description:
+      "Stop supervising and hide one owned agent without closing its " +
+      "terminal or deleting history. A live child may keep working.",
+    parameters: targetParam,
+    async execute(_id, { target }) {
+      await current().forget(target);
+      return result({ forgotten: true });
+    },
+  });
+
+  pi.registerTool({
+    name: "rex_subagent_resume",
+    label: "Recover lost child",
+    description:
+      "Start an idle replacement in this Rex session from a lost local " +
+      "agent's history. No replay of assignments or messaging grants.",
+    parameters: targetParam,
+    async execute(_id, { target }) {
+      return result(summary(await current().resume(target)));
+    },
+  });
+
   pi.registerTool({
     ...agentTool("list"),
     name: "rex_subagents_list",
@@ -701,42 +729,78 @@ export default function extension(pi: ExtensionAPI): void {
       "Not a waiting/polling tool.",
     parameters: empty,
     async execute() {
-      return result([...current().runs.values()].map(summary));
+      return result(current().list().map(summary));
     },
   });
 
   pi.registerCommand("rexlings", {
     description:
-      "Inspect children, diagnose the Rex connection, or " +
-      "interrupt/cancel a child",
+      "List, interrupt, cancel, forget or resume children; diagnose Rex",
     handler: async (args, ctx) => {
-      const [verb, target] = args.trim().split(/\s+/);
-      if (verb === "doctor") {
-        ctx.ui.notify(
-          JSON.stringify({
-            parent,
-            rexSession,
-            config: `${agentDirectory()}/rexlings/config.json`,
-            problem: host?.problem ?? (host ? null : diagnosis),
-            runs: host?.runs.size ?? 0,
-          }),
-          "info",
-        );
-        return;
+      const [verb = "", target] = args.trim().split(/\s+/);
+
+      switch (verb) {
+        case "":
+        case "list":
+          ctx.ui.notify(agentListText(current().list()), "info");
+          return;
+
+        case "doctor":
+          ctx.ui.notify(
+            JSON.stringify({
+              parent,
+              rexSession,
+              config: `${agentDirectory()}/rexlings/config.json`,
+              problem: host?.problem ?? (host ? null : diagnosis),
+              runs: host?.list().length ?? 0,
+            }),
+            "info",
+          );
+          return;
+
+        case "forget":
+          if (target) {
+            await current().forget(target);
+            ctx.ui.notify(
+              "Forgot agent. Terminal and files left intact.",
+              "info",
+            );
+            return;
+          }
+          break;
+
+        case "resume":
+          if (target) {
+            ctx.ui.notify(
+              agentListText([await current().resume(target)]),
+              "info",
+            );
+            return;
+          }
+          break;
+
+        case "cancel":
+          if (target) {
+            const { run } = await current().cancel(target);
+            ctx.ui.notify(agentListText([run]), "info");
+            return;
+          }
+          break;
+
+        case "interrupt":
+          if (target) {
+            const { run } = await current().interrupt(target);
+            ctx.ui.notify(agentListText([run]), "info");
+            return;
+          }
+          break;
       }
-      if ((verb === "cancel" || verb === "interrupt") && target) {
-        const value =
-          verb === "cancel"
-            ? await current().cancel(target)
-            : await current().interrupt(target);
-        ctx.ui.notify(agentListText([value.run]), "info");
-        return;
-      }
-      const message =
-        !verb || verb === "list"
-          ? agentListText([...current().runs.values()])
-          : "Usage: /rexlings [list | doctor | interrupt <id> | cancel <id>]";
-      ctx.ui.notify(message, "info");
+
+      ctx.ui.notify(
+        "Usage: /rexlings [list | doctor | interrupt <id> | " +
+          "cancel <id> | forget <id> | resume <id>]",
+        "info",
+      );
     },
   });
 }

@@ -578,7 +578,9 @@ test(
         "rex_sessions_list",
         "rex_subagent",
         "rex_subagent_cancel",
+        "rex_subagent_forget",
         "rex_subagent_interrupt",
+        "rex_subagent_resume",
         "rex_subagents_list",
       ],
     );
@@ -769,6 +771,142 @@ test(
     const { result } = await until(() => f.results[0], "budget report");
     assert.equal(result.outcome, "failed");
     assert.match(result.text, /durationSeconds/);
+  },
+);
+
+test(
+  "lost agents retire quietly and resume from private history",
+  {
+    timeout: 30000,
+  },
+  async (t) => {
+    const f = await fixture(t);
+    const first = await f.host(true);
+    const agent = await first.launch({
+      ...model,
+      cwd: f.cwd,
+      task: "OLD_CONTEXT",
+      persistent: true,
+      sendTo: ["parent"],
+      sharedRecord: true,
+    });
+    await until(() => first.runs.get(agent.id)?.activity === "idle", "idle");
+    const saved = first.runs.get(agent.id)!;
+    const history = readFileSync(saved.sessionFile!);
+    await first.shutdown(true);
+
+    // Model legacy manifests after a reboot. Even if a block ID still
+    // resolves, a stale cancellation must never close that block.
+    for (let i = 0; i < 9; i++) {
+      const id = i ? randomUUID() : agent.id;
+      const directory = join(first.root, id);
+      mkdirSync(directory, { recursive: true, mode: 0o700 });
+      writeFileSync(
+        join(directory, i === 1 ? "run.retired.json" : "run.json"),
+        JSON.stringify({
+          ...saved,
+          id,
+          name: "stale-" + i,
+          instance: "old-instance",
+          localHostId: undefined,
+          activity: undefined,
+          cancelled: i !== 8,
+          problem: "Cancellation unconfirmed",
+        }),
+      );
+    }
+    const recovered = await f.host(true);
+    assert.equal(recovered.list().length, 9);
+    for (const run of recovered.list()) {
+      assert.equal(run.result?.outcome, "lost");
+      assert.equal(run.problem, null);
+      assert.ok(run.delivered);
+    }
+    assert.deepEqual(f.results, []);
+    assert.equal(recovered.active, false);
+    assert.ok((await f.blocks()).some((b) => b.block_id === agent.terminal));
+
+    const replacement = await recovered.resume("stale-0");
+    assert.notEqual(replacement.sessionFile, saved.sessionFile);
+    assert.deepEqual(replacement.sendTo, []);
+    assert.equal(replacement.sharedRecord, false);
+    await until(
+      () => recovered.runs.get(replacement.id)?.activity === "idle",
+      "replacement",
+    );
+
+    await recovered.assign(replacement.id, "NEW_TASK");
+    await until(() => f.requests.length === 2, "replacement task");
+    assert.match(JSON.stringify(f.requests[1]!.messages), /OLD_CONTEXT/);
+    assert.deepEqual(readFileSync(saved.sessionFile!), history);
+
+    await recovered.forget(replacement.id);
+    await recovered.forget("stale-1");
+    await recovered.shutdown(true);
+
+    const again = await f.host();
+    assert.equal(again.list().length, 8);
+    assert.ok(again.list().every((r) => r.result?.outcome === "lost"));
+    assert.ok(
+      (await f.blocks()).some((b) => b.block_id === replacement.terminal),
+    );
+    assert.ok(existsSync(replacement.sessionFile!));
+    assert.deepEqual(f.results, []);
+  },
+);
+
+test(
+  "disconnected agents retry without adopting another host",
+  {
+    timeout: 30000,
+  },
+  async (t) => {
+    const f = await fixture(t);
+    const remote = await fixture(t, keeper, true);
+    const first = await f.host(true);
+    const run = await first.launch({ ...model, cwd: f.cwd, persistent: true });
+    await first.shutdown(true);
+
+    const path = join(first.root, run.id, "run.json");
+    const identity = JSON.parse(await remote.rex("whoami", "--json"));
+    const offline = {
+      ...run,
+      remoteHost: "fixture",
+      remoteHostId: identity.host_id,
+      localHostId: undefined,
+      rexSession: remote.session,
+      instance: randomUUID(),
+      terminal: remote.parent,
+      cancelled: true,
+    };
+    writeFileSync(path, JSON.stringify(offline));
+
+    const host = await f.host(true);
+    assert.equal(host.runs.get(run.id)?.disconnected, true);
+    assert.equal(host.runs.get(run.id)?.result, null);
+
+    await f.rex("hosts", "add", "fixture", remote.endpoint);
+    await until(
+      () => host.runs.get(run.id)?.result?.outcome === "lost",
+      "retry",
+    );
+    assert.ok(
+      (await remote.blocks()).some((b) => b.block_id === remote.parent),
+    );
+    await host.shutdown(true);
+
+    writeFileSync(
+      path,
+      JSON.stringify({ ...offline, remoteHostId: randomUUID() }),
+    );
+    const changed = await f.host(true);
+    assert.equal(changed.runs.get(run.id)?.disconnected, true);
+    assert.equal(
+      changed.runs.get(run.id)?.problem,
+      "Rex host identity changed",
+    );
+    assert.equal(changed.runs.get(run.id)?.result, null);
+    assert.deepEqual(f.results, []);
   },
 );
 

@@ -22,10 +22,25 @@ export type RexEvent =
   | { kind: "exit"; block: string }
   | { kind: "status"; block: string; state: string | null };
 
-interface Identity {
-  endpoint: string;
-  instance: string;
+export interface ServerIdentity {
   host: string;
+  instance: string;
+}
+
+export interface Identity extends ServerIdentity {
+  endpoint: string;
+}
+
+export class InstanceChanged extends Error implements ServerIdentity {
+  readonly host: string;
+  readonly instance: string;
+
+  constructor(identity: ServerIdentity) {
+    super("The Rex server instance changed");
+    this.name = "InstanceChanged";
+    this.host = identity.host;
+    this.instance = identity.instance;
+  }
 }
 
 export class Rex {
@@ -53,7 +68,9 @@ export class Rex {
       typeof value.endpoint !== "string" ||
       !value.endpoint ||
       typeof value.instance_id !== "string" ||
-      typeof value.host_id !== "string"
+      !value.instance_id ||
+      typeof value.host_id !== "string" ||
+      !value.host_id
     )
       throw new Error("Rex did not report a server identity");
     if (
@@ -68,22 +85,30 @@ export class Rex {
       );
     }
 
-    const identity = {
+    const identity: Identity = {
       endpoint: value.endpoint,
       instance: value.instance_id,
       host: value.host_id,
     };
+
+    if (!this.#identity) {
+      this.#identity = identity;
+      return identity;
+    }
+
     if (
-      this.#identity &&
-      (identity.instance !== this.#identity.instance ||
-        identity.host !== this.#identity.host ||
-        identity.endpoint !== this.#identity.endpoint)
+      identity.host !== this.#identity.host ||
+      identity.endpoint !== this.#identity.endpoint
     )
       throw new Error(
         "The Rex server changed; refusing to control runs from the old " +
           "instance",
       );
-    return (this.#identity ??= identity);
+
+    if (identity.instance !== this.#identity.instance)
+      throw new InstanceChanged(identity);
+
+    return this.#identity;
   }
 
   async hosts(): Promise<{ name: string; registration: string }[]> {

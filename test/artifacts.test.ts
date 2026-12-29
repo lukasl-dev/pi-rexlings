@@ -15,7 +15,14 @@ test("result tags require literal strings", () => {
     text: "The actual answer",
     session: null,
   };
-  for (const outcome of ["completed", "failed", "cancelled", "help"]) {
+  for (const outcome of [
+    "completed",
+    "failed",
+    "cancelled",
+    "help",
+    "lost",
+    "forgotten",
+  ]) {
     const value = { ...result, outcome, extra: "retained" };
     assert.deepEqual(parseResult(value, result.id), value);
   }
@@ -87,6 +94,25 @@ test("run manifests validate their tags, Rex IDs and nested results", () => {
   ]) {
     assert.equal(parse({ ...run, thinking }).thinking, thinking);
   }
+  const disconnected = parse({
+    ...run,
+    disconnected: true,
+    problem: "Host unavailable",
+  });
+  assert.equal(disconnected.phase, "starting");
+  assert.equal(disconnected.disconnected, true);
+
+  const forgotten = parse({
+    ...run,
+    phase: "finished",
+    result,
+    disconnected: false,
+    forgotten: true,
+  });
+  assert.equal(forgotten.phase, "finished");
+  assert.equal(forgotten.forgotten, true);
+  assert.equal("disconnected" in forgotten, false);
+
   for (const change of [
     { phase: ["finished"] },
     { phase: "finished" },
@@ -97,6 +123,12 @@ test("run manifests validate their tags, Rex IDs and nested results", () => {
     { terminal: "block:abbreviated" },
     { window: 1 },
     { rexSession: "other-name" },
+    { localHostId: "" },
+    { localHostId: "host-a", remoteHost: "remote" },
+    { remoteHostId: "host-b" },
+    { forgotten: true },
+    { disconnected: true },
+    { phase: "finished", result, disconnected: true, problem: "Offline" },
     {
       result: {
         version: 1,

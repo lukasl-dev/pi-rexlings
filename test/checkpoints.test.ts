@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { childResult, type LiveRun } from "../src/artifacts.ts";
+import { childResult, type ConnectedRun } from "../src/artifacts.ts";
 import { checkpoint, restoreCheckpoint } from "../src/checkpoints.ts";
 import { prepareSession } from "../src/sessions.ts";
 
@@ -26,7 +26,7 @@ function fixture(t: TestContext) {
   const source = session.getSessionFile();
   assert.ok(source);
   session.appendMessage({ role: "user", content: "first", timestamp: 0 });
-  const run: LiveRun = {
+  const run: ConnectedRun = {
     version: 1,
     id: randomUUID(),
     owner: "owner",

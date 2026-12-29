@@ -10,7 +10,17 @@ import { dirname, join } from "node:path";
 import { object } from "./config.ts";
 import { validOptions, type Options } from "./options.ts";
 
-const outcomes = ["completed", "failed", "cancelled", "help"] as const;
+const retiredOutcomes = ["lost", "forgotten"] as const;
+
+export type RetiredOutcome = (typeof retiredOutcomes)[number];
+
+const outcomes = [
+  "completed",
+  "failed",
+  "cancelled",
+  "help",
+  ...retiredOutcomes,
+] as const;
 
 export type Outcome = (typeof outcomes)[number];
 
@@ -70,6 +80,7 @@ interface Agent extends Options {
   created: number;
 
   instance: string;
+  localHostId?: string;
   rexSession: string;
   remoteHost?: string;
   remoteHostId?: string;
@@ -95,13 +106,27 @@ interface Agent extends Options {
   problem: string | null;
 }
 
-export type LiveRun = Agent & {
+export type ConnectedRun = Agent & {
   phase: LivePhase;
+  disconnected?: never;
+  forgotten?: never;
   result: null;
 };
 
+export type DisconnectedRun = Agent & {
+  phase: LivePhase;
+  disconnected: true;
+  problem: string;
+  forgotten?: never;
+  result: null;
+};
+
+export type LiveRun = ConnectedRun | DisconnectedRun;
+
 export type FinishedRun = Agent & {
   phase: "finished";
+  disconnected?: never;
+  forgotten?: boolean;
   result: ChildResult;
 };
 
@@ -198,14 +223,38 @@ export function parseRun(
   id: string,
   parentSession: string,
 ): Run {
-  const valid =
-    object(value) &&
+  if (!object(value)) throw new Error(`Invalid run manifest: ${id}`);
+
+  const validIdentity =
     value.version === 1 &&
     value.owner === owner &&
     value.id === id &&
     [value.name, value.taskName, value.cwd, value.model, value.instance].every(
       (v) => typeof v === "string",
     ) &&
+    thinkingLevels.some((level) => level === value.thinking) &&
+    typeof value.created === "number";
+
+  const validDestination =
+    (value.rexSession === undefined || rexId(value.rexSession, "session")) &&
+    (value.localHostId === undefined ||
+      (typeof value.localHostId === "string" &&
+        value.localHostId.length > 0 &&
+        value.remoteHost === undefined)) &&
+    (value.remoteHost === undefined ||
+      (typeof value.remoteHost === "string" &&
+        value.remoteHost.length > 0 &&
+        !/[\x00-\x1f\x7f]/.test(value.remoteHost) &&
+        rexId(value.rexSession, "session"))) &&
+    (value.remoteHostId === undefined ||
+      (typeof value.remoteHostId === "string" &&
+        value.remoteHostId.length > 0 &&
+        value.remoteHost !== undefined)) &&
+    (value.runtime === undefined ||
+      (typeof value.runtime === "string" &&
+        /^[a-f0-9]{64}$/.test(value.runtime)));
+
+  const validPersistence =
     [value.remoteDirectory, value.sessionFile, value.recordHead].every(
       (v) => v === undefined || typeof v === "string",
     ) &&
@@ -227,21 +276,9 @@ export function parseRun(
       (v) => v === undefined || typeof v === "boolean",
     ) &&
     [value.received, value.sent].every((v) => v === undefined || isCount(v)) &&
-    (value.sendTo === undefined || isStringArray(value.sendTo)) &&
-    thinkingLevels.some((level) => level === value.thinking) &&
-    typeof value.created === "number" &&
-    (value.rexSession === undefined || rexId(value.rexSession, "session")) &&
-    (value.remoteHost === undefined ||
-      (typeof value.remoteHost === "string" &&
-        value.remoteHost.length > 0 &&
-        !/[\x00-\x1f\x7f]/.test(value.remoteHost) &&
-        rexId(value.rexSession, "session"))) &&
-    (value.remoteHostId === undefined ||
-      (typeof value.remoteHostId === "string" &&
-        value.remoteHostId.length > 0)) &&
-    (value.runtime === undefined ||
-      (typeof value.runtime === "string" &&
-        /^[a-f0-9]{64}$/.test(value.runtime))) &&
+    (value.sendTo === undefined || isStringArray(value.sendTo));
+
+  const validState =
     (value.window === null || rexId(value.window, "window")) &&
     (value.terminal === null || rexId(value.terminal, "block")) &&
     typeof value.cancelled === "boolean" &&
@@ -250,27 +287,50 @@ export function parseRun(
       value.phase === "finalizing" ||
       livePhases.some((phase) => phase === value.phase)) &&
     (value.status === null || typeof value.status === "string") &&
-    (value.problem === null || typeof value.problem === "string");
-  if (!valid) throw new Error(`Invalid run manifest: ${id}`);
+    (value.problem === null || typeof value.problem === "string") &&
+    (value.disconnected === undefined ||
+      typeof value.disconnected === "boolean") &&
+    (value.forgotten === undefined || typeof value.forgotten === "boolean") &&
+    (!value.forgotten || value.phase === "finished") &&
+    (!value.disconnected ||
+      (value.phase !== "finished" && typeof value.problem === "string"));
+
+  if (!validIdentity || !validDestination || !validPersistence || !validState)
+    throw new Error(`Invalid run manifest: ${id}`);
 
   if (value.result !== null) parseResult(value.result, id);
 
   const rexSession = rexId(value.rexSession, "session")
     ? value.rexSession
     : parentSession;
+
   if (value.phase === "finished") {
     if (value.result === null)
       throw new Error(`Finished run has no result: ${id}`);
-    return { ...value, rexSession } as unknown as FinishedRun;
+    const { disconnected: _, ...rest } = value;
+    return { ...rest, rexSession } as unknown as FinishedRun;
   }
 
   // Legacy finalizing runs published before Rex confirmed exit.
+  const { forgotten: _, ...rest } = value;
+  const phase = value.phase === "finalizing" ? "running" : value.phase;
+  if (value.disconnected) {
+    return {
+      ...rest,
+      rexSession,
+      phase,
+      disconnected: true,
+      result: null,
+    } as unknown as DisconnectedRun;
+  }
+
+  const { disconnected: __, ...connected } = rest;
   return {
-    ...value,
+    ...connected,
     rexSession,
-    phase: value.phase === "finalizing" ? "running" : value.phase,
+    phase,
     result: null,
-  } as unknown as LiveRun;
+  } as unknown as ConnectedRun;
 }
 
 export function saveRun(root: string, run: Run): void {

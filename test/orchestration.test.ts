@@ -4,7 +4,11 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
-import { childResult, type LiveRun } from "../src/artifacts.ts";
+import {
+  childResult,
+  type ConnectedRun,
+  type FinishedRun,
+} from "../src/artifacts.ts";
 import { launchOptions } from "../src/options.ts";
 import { Routing } from "../src/routing.ts";
 import { enqueue, saveAnswer, taskStatus, taskText } from "../src/tasks.ts";
@@ -46,7 +50,7 @@ test("routes survive reload and reject cycles without losing edges", (t) => {
 
 test("task IDs select separate durable answers and queues are bounded", (t) => {
   const root = fixture(t);
-  const run: LiveRun = {
+  const run: ConnectedRun = {
     id: randomUUID(),
     version: 1,
     owner: "test",
@@ -88,6 +92,27 @@ test("task IDs select separate durable answers and queues are bounded", (t) => {
   saveAnswer(root, answer);
   assert.deepEqual(taskStatus(root, run, first.id).result, answer);
   assert.equal(taskStatus(root, run, second.id).phase, "queued");
+
+  const lostResult = childResult(
+    run.id,
+    "lost",
+    "Original Rex instance is gone",
+  );
+  const finished: FinishedRun = {
+    ...run,
+    phase: "finished",
+    assignment: second.id,
+    result: lostResult,
+  };
+  assert.deepEqual(taskStatus(root, finished, first.id).result, answer);
+  assert.equal(taskStatus(root, finished, second.id).phase, "lost");
+  assert.deepEqual(taskStatus(root, finished, second.id).result, lostResult);
+
+  const third = enqueue(root, run, "three", 0);
+  const queuedAfterFinish = taskStatus(root, finished, third.id);
+  assert.equal(queuedAfterFinish.phase, "cancelled");
+  assert.equal(queuedAfterFinish.result, undefined);
+
   run.queue = Array.from({ length: 128 }, () => ({
     id: randomUUID(),
     priority: 0,

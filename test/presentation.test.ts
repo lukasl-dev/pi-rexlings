@@ -17,7 +17,22 @@ import {
   agentTool,
   agentWidget,
 } from "../src/presentation.ts";
-import type { Run, LiveRun, FinishedRun } from "../src/artifacts.ts";
+import type {
+  ConnectedRun,
+  DisconnectedRun,
+  FinishedRun,
+  Run,
+} from "../src/artifacts.ts";
+
+type RunOverrides =
+  | Partial<ConnectedRun>
+  | (Partial<DisconnectedRun> & {
+      disconnected: true;
+      problem: string;
+    })
+  | (Partial<FinishedRun> & {
+      phase: "finished";
+    });
 
 const themeModule =
   "../node_modules/@earendil-works/pi-coding-agent/" +
@@ -25,14 +40,8 @@ const themeModule =
 initTheme("dark", false);
 const { theme } = await import(themeModule);
 
-function run(
-  overrides:
-    | Partial<LiveRun>
-    | (Partial<FinishedRun> & {
-        phase: "finished";
-      }) = {},
-): Run {
-  const base: LiveRun = {
+function run(overrides: RunOverrides = {}): Run {
+  const base: ConnectedRun = {
     version: 1,
     id: "run-id",
     owner: "owner",
@@ -53,18 +62,26 @@ function run(
     problem: null,
     result: null,
   };
-  if (overrides.phase !== "finished") return { ...base, ...overrides };
-  return {
-    ...base,
-    ...overrides,
-    result: overrides.result ?? {
-      id: base.id,
-      version: 1,
-      outcome: "completed",
-      text: "",
-      session: null,
-    },
-  };
+
+  if (overrides.phase === "finished") {
+    return {
+      ...base,
+      ...overrides,
+      result: overrides.result ?? {
+        id: base.id,
+        version: 1,
+        outcome: "completed",
+        text: "",
+        session: null,
+      },
+    };
+  }
+
+  if (overrides.disconnected) {
+    return { ...base, ...overrides };
+  }
+
+  return { ...base, ...overrides };
 }
 
 function plain(component: Component, width = 100): string {
@@ -136,6 +153,31 @@ test("widget distinguishes idle, interrupted and finished agents", () => {
     lines[2]!.indexOf("Run checks"),
   );
   assert.doesNotMatch(lines.join("\n"), /done-owl|Completed/);
+});
+
+test("group disconnected children and omit lost ones", () => {
+  const runs = Array.from({ length: 9 }, () =>
+    run({ disconnected: true, problem: "Host unavailable" }),
+  );
+  runs.push(
+    run({
+      phase: "finished",
+      result: {
+        version: 1,
+        id: "old",
+        session: null,
+        outcome: "lost",
+        text: "Rex restarted",
+      },
+    }),
+  );
+
+  const widget = plain(agentWidget(runs, undefined, theme));
+  assert.equal(widget, "Agents · 0 active · 9 disconnected");
+
+  const list = agentListText(runs);
+  assert.match(list, /Disconnected/);
+  assert.match(list, /Lost/);
 });
 
 test("folded agent widget surfaces late problems and stays bounded", () => {
